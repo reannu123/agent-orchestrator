@@ -402,7 +402,7 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 	}
 
 	conv, reconnected, err := d.connectSession(
-		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false,
+		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false, cfg.PinnedReviewerSettings,
 	)
 	if err != nil {
 		return nil, err
@@ -412,6 +412,12 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 		// mismatch, not permission to destroy a provider that may still be working.
 		_ = conv.Close()
 		return nil, errors.New("persistent chat host already owns a provider conversation for a fresh session")
+	}
+
+	if cfg.PinnedReviewerSettings {
+		if err := verifyReviewerAccount(ctx, conv, cfg.ReviewerAccountEmail); err != nil {
+			return nil, err
+		}
 	}
 
 	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
@@ -458,6 +464,10 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 		return nil, errors.New("thread/start returned no thread id")
 	}
 
+	if cfg.PinnedReviewerSettings && (resp.Model != cfg.Model || resp.ReasoningEffort != cfg.Effort) {
+		_ = conv.Terminate()
+		return nil, ports.ErrChatPinnedSettings
+	}
 	conv.start(resp.Thread.ID, resp.Model, resp.ReasoningEffort)
 	return conv, nil
 }
@@ -482,10 +492,15 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	}
 
 	conv, reconnected, err := d.connectSession(
-		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, cfg.ReconnectOnly,
+		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, cfg.ReconnectOnly, cfg.PinnedReviewerSettings,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.PinnedReviewerSettings {
+		if err := verifyReviewerAccount(ctx, conv, cfg.ReviewerAccountEmail); err != nil {
+			return nil, err
+		}
 	}
 	if reconnected {
 		// The host preserved the already-initialized app-server connection and its
@@ -533,7 +548,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 		ServiceTier     *string `json:"serviceTier"`
 	}
 	err = conv.conn.request(resumeCtx, "thread/resume", params, &resp)
-	if err != nil && cfg.FreshIfMissing && codexThreadMissing(err) {
+	if err != nil && cfg.FreshIfMissing && !cfg.PinnedReviewerSettings && codexThreadMissing(err) {
 		// The caller proved the thread never had a turn (a switch target that
 		// had not answered), so Codex never saved it: a new thread loses nothing.
 		delete(params, "threadId")
@@ -567,8 +582,29 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	// thread/resume does not report the collaboration mode, and Plan sticks to
 	// the thread across a restart, so the next turn states it.
 	conv.planUnknown = true
+	if cfg.PinnedReviewerSettings && (resp.Model != cfg.Model || resp.ReasoningEffort != cfg.Effort) {
+		_ = conv.Terminate()
+		return nil, ports.ErrChatPinnedSettings
+	}
 	conv.start(cfg.ProviderConversationID, resp.Model, resp.ReasoningEffort)
 	return conv, nil
+}
+
+// verifyReviewerAccount gates thread operations and live adoption on the
+// identity of the connection that would actually run the review.
+func verifyReviewerAccount(ctx context.Context, conv *conversation, expectedEmail string) error {
+	checkCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if expectedEmail != "" {
+		identity, err := readCodexAccount(checkCtx, conv.conn, false)
+		if err == nil && identity.Authentication == domain.AgentAuthenticationAuthorized &&
+			identity.Method == domain.CodexAuthMethodChatGPT && identity.Email != nil &&
+			strings.EqualFold(*identity.Email, expectedEmail) {
+			return nil
+		}
+	}
+	_ = conv.Terminate()
+	return ports.ErrChatReviewerAccountMismatch
 }
 
 // codexThreadMissing reports a thread/resume refused because Codex has no
@@ -659,7 +695,7 @@ func (d *Driver) connectSession(
 	env map[string]string,
 	prepareEnv func(context.Context) (map[string]string, error),
 	providerScopeID string,
-	reconnectOnly bool,
+	reconnectOnly, pinnedReviewer bool,
 ) (*conversation, bool, error) {
 	// Injected driver tests intentionally retain the direct pipe launcher. The
 	// shipped driver uses spawnAppServer and therefore the persistent host.
@@ -685,13 +721,17 @@ func (d *Driver) connectSession(
 			return nil, false, fmt.Errorf("%w: %w", ports.ErrChatDriverUnavailable, err)
 		}
 	}
+	argv := []string{bin, "app-server"}
+	if pinnedReviewer {
+		argv = []string{bin, "-c", `cli_auth_credentials_store="file"`, "-c", `model_provider="openai"`, "app-server"}
+	}
 	hostConfig := persistenthost.Config{
 		SessionID:     string(sessionID),
 		ReconnectOnly: reconnectOnly,
 		DataDir:       dataDir,
 		Workdir:       workdir,
 		Env:           envSlice(env),
-		Argv:          []string{bin, "app-server"},
+		Argv:          argv,
 	}
 	if prepareEnv != nil {
 		hostConfig.Prepare = func(prepareCtx context.Context) (persistenthost.PreparedProvider, error) {
@@ -700,7 +740,7 @@ func (d *Driver) connectSession(
 				return persistenthost.PreparedProvider{}, prepareErr
 			}
 			return persistenthost.PreparedProvider{
-				Env: envSlice(preparedEnv), Argv: []string{bin, "app-server"},
+				Env: envSlice(preparedEnv), Argv: argv,
 			}, nil
 		}
 	}
@@ -743,6 +783,10 @@ func (d *Driver) connectSession(
 		}
 		if !fresh {
 			return conv, true, nil
+		}
+		if pinnedReviewer {
+			_ = conv.Terminate()
+			return nil, false, ports.ErrChatRecoveryInconclusive
 		}
 		proc.reconnected = false
 		return conv, false, nil
@@ -933,7 +977,7 @@ func (d *Driver) ForkIntoHost(ctx context.Context, sourceProviderConversationID,
 	if !filepath.IsAbs(cfg.WorkspacePath) {
 		return nil, fmt.Errorf("workspace path must be absolute, got %q", cfg.WorkspacePath)
 	}
-	conv, reconnected, err := d.connectSession(ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false)
+	conv, reconnected, err := d.connectSession(ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false, false)
 	if err != nil {
 		return nil, err
 	}

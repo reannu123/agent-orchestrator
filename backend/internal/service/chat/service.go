@@ -838,19 +838,21 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	// Conversation settings are durable user choices. Restore the selected
 	// model when rebuilding a controller after a daemon restart; the caller's
 	// session default must not silently replace it.
-	if cfg.ProviderConversationID != "" && conversation.Settings.Model != "" {
+	if cfg.ProviderConversationID != "" && !cfg.PinnedReviewerSettings && conversation.Settings.Model != "" {
 		cfg.Model = conversation.Settings.Model
 	}
-	if cfg.ProviderConversationID != "" {
+	if cfg.ProviderConversationID != "" && !cfg.PinnedReviewerSettings {
 		cfg.Effort = conversation.Settings.ReasoningEffort
 	}
-	if cfg.ProviderConversationID != "" && conversation.Settings.ApprovalMode != "" {
+	if cfg.ProviderConversationID != "" && !cfg.PinnedReviewerSettings && conversation.Settings.ApprovalMode != "" {
 		cfg.Permissions = conversation.Settings.ApprovalMode
 	}
 	if cfg.ProviderConversationID == "" {
 		if err := chatAdmissionError(driver, cfg.Harness, caps, cfg.Permissions); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.ProviderConversationID == "" || cfg.PinnedReviewerSettings {
 		conversation.Settings.Model = cfg.Model
 		conversation.Settings.ReasoningEffort = cfg.Effort
 		conversation.Settings.ApprovalMode = cfg.Permissions
@@ -888,8 +890,10 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// A target that has not answered yet still needs its standing context, though
 		// the source's turns come before it.
 		unanswered := s.branchUnanswered(ctx, cfg.SessionID, conversation.ID, activeBranch)
-		freshIfMissing = freshIfMissing || unanswered
+		freshIfMissing = !cfg.PinnedReviewerSettings && (freshIfMissing || unanswered)
 		conv, err = resume(ctx, ports.ChatResumeConfig{
+			PinnedReviewerSettings: cfg.PinnedReviewerSettings,
+			ReviewerAccountEmail:   cfg.ReviewerAccountEmail,
 			SessionID:              hostID,
 			ProviderConversationID: cfg.ProviderConversationID,
 			FreshIfMissing:         freshIfMissing,
@@ -910,20 +914,22 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		})
 	} else {
 		conv, err = driver.Start(ctx, ports.ChatStartConfig{
-			ProviderIDsScoped:     providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
-			SessionID:             hostID,
-			DataDir:               cfg.DataDir,
-			WorkspacePath:         cfg.WorkspacePath,
-			Env:                   cfg.Env,
-			PrepareEnv:            prepareEnv,
-			Model:                 cfg.Model,
-			Effort:                cfg.Effort,
-			Permissions:           cfg.Permissions,
-			ReadOnly:              cfg.ReadOnly,
-			SystemPrompt:          providerSystemPrompt,
-			ProviderScopeID:       providerScopeID,
-			AdditionalDirectories: cfg.AdditionalDirectories,
-			MCPServers:            cfg.MCPServers,
+			PinnedReviewerSettings: cfg.PinnedReviewerSettings,
+			ReviewerAccountEmail:   cfg.ReviewerAccountEmail,
+			ProviderIDsScoped:      providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
+			SessionID:              hostID,
+			DataDir:                cfg.DataDir,
+			WorkspacePath:          cfg.WorkspacePath,
+			Env:                    cfg.Env,
+			PrepareEnv:             prepareEnv,
+			Model:                  cfg.Model,
+			Effort:                 cfg.Effort,
+			Permissions:            cfg.Permissions,
+			ReadOnly:               cfg.ReadOnly,
+			SystemPrompt:           providerSystemPrompt,
+			ProviderScopeID:        providerScopeID,
+			AdditionalDirectories:  cfg.AdditionalDirectories,
+			MCPServers:             cfg.MCPServers,
 		})
 	}
 	if err != nil {
@@ -3014,6 +3020,9 @@ func (s *Service) SetTurnSettings(
 	return s.setTurnSettings(ctx, controller, domain.SessionConversationOwner(id), settings)
 }
 
+// ErrReviewerSettingsFixed rejects changes to a bound reviewer launch.
+var ErrReviewerSettingsFixed = errors.New("the reviewer model and reasoning effort are pinned")
+
 // ErrReviewerPermissionsFixed rejects changes to unattended reviewer approval policy.
 var ErrReviewerPermissionsFixed = errors.New("reviewer approval permissions are fixed")
 
@@ -3033,6 +3042,18 @@ func (s *Service) setTurnSettings(ctx context.Context, controller *Controller, o
 	previous := controller.Settings()
 	if owner.Kind == domain.ConversationOwnerReview && settings.ApprovalMode != previous.ApprovalMode {
 		return domain.ConversationSettings{}, ErrReviewerPermissionsFixed
+	}
+	if owner.Kind == domain.ConversationOwnerReview &&
+		(settings.Model != previous.Model || settings.ReasoningEffort != previous.ReasoningEffort) {
+		if store, ok := s.store.(reviewerConversationStore); ok {
+			review, found, err := store.GetReviewByID(ctx, owner.ID)
+			if err != nil {
+				return domain.ConversationSettings{}, err
+			}
+			if found && review.LaunchBinding.AccountID != "" {
+				return domain.ConversationSettings{}, ErrReviewerSettingsFixed
+			}
+		}
 	}
 	settings.OpenCodeMode = previous.OpenCodeMode
 	if err := controller.SetSettings(ctx, settings); err != nil {

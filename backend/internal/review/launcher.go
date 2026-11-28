@@ -75,6 +75,7 @@ type LaunchSpec struct {
 	ProjectEnv      map[string]string
 	Harness         domain.ReviewerHarness
 	AgentConfig     domain.AgentConfig
+	ReviewerAccount ports.ReviewerAccountLaunch
 	WorkspacePath   string
 	AgentSessionID  string
 	// ProviderConversationID is the typed Chat driver's stable conversation id.
@@ -118,6 +119,8 @@ type ReviewerChatStart struct {
 	Prompt                 string
 	SystemPrompt           string
 	ProviderConversationID string
+	PinnedSettings         bool
+	ReviewerAccountEmail   string
 }
 
 // ReviewerChatController is the narrow bridge from the review engine to the
@@ -161,6 +164,7 @@ type agentLauncher struct {
 	auth       agentAuthResolver
 	executable func() (string, error)
 	chat       ReviewerChatController
+	accountEnv func(context.Context, string) (ports.ReviewerAccountLaunch, error)
 	forceStop  forceStopHooks
 	stops      forceStopState
 }
@@ -184,6 +188,22 @@ type LauncherOption func(*agentLauncher)
 // adapters. A nil controller intentionally keeps every reviewer on TUI.
 func WithReviewerChat(chat ReviewerChatController) LauncherOption {
 	return func(l *agentLauncher) { l.chat = chat }
+}
+
+// WithReviewerAccountEnv resolves an enrolled reviewer account for this launch.
+func WithReviewerAccountEnv(resolve func(context.Context, string) (ports.ReviewerAccountLaunch, error)) LauncherOption {
+	return func(l *agentLauncher) { l.accountEnv = resolve }
+}
+
+func (l *agentLauncher) ResolveReviewerAccount(ctx context.Context, id string) (ports.ReviewerAccountLaunch, error) {
+	if l.accountEnv == nil {
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnsupported
+	}
+	env, err := l.accountEnv(ctx, id)
+	if err != nil {
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnavailable
+	}
+	return env, nil
 }
 
 // WithAgentAuth lets reviewer preflight reuse the agent auth catalog for the
@@ -466,6 +486,9 @@ func (l *agentLauncher) Spawn(ctx context.Context, spec LaunchSpec) (LaunchResul
 			return l.startReviewerChat(ctx, spec, inv, profile, false)
 		}
 	}
+	if spec.ReviewerAccount.Env != nil {
+		return LaunchResult{}, ErrReviewerAccountUnsupported
+	}
 	// A retained native id means this stable reviewer has provider-owned
 	// history even though its terminal process is gone. Recreate the pane by
 	// resuming that conversation; a first launch has no id and still pins the
@@ -483,6 +506,9 @@ func (l *agentLauncher) RestoreTerminal(ctx context.Context, spec LaunchSpec) (L
 			return l.startReviewerChat(ctx, spec, inv, profile, true)
 		}
 	}
+	if spec.ReviewerAccount.Env != nil {
+		return LaunchResult{}, ErrReviewerAccountUnsupported
+	}
 	return l.launchReviewerTerminalWithMode(ctx, spec, inv, true)
 }
 
@@ -499,13 +525,26 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	env := l.runtimeEnv(ctx, spec, nil, nil)
+	for key, value := range spec.ReviewerAccount.Env {
+		env[key] = value
+	}
+	start := ReviewerChatStart{ReviewerAccountEmail: spec.ReviewerAccount.Email, PinnedSettings: spec.ReviewerAccount.Env != nil, BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
 		providerID, err = l.chat.StartReviewChat(ctx, start)
 	}
 	if err != nil {
+		if start.PinnedSettings {
+			if errors.Is(err, ports.ErrChatReviewerAccountMismatch) {
+				return LaunchResult{}, ErrReviewerAccountUnavailable
+			}
+			if errors.Is(err, ports.ErrChatPinnedSettings) {
+				return LaunchResult{}, ports.ErrChatPinnedSettings
+			}
+			return LaunchResult{}, errors.New("bound reviewer Chat could not start or resume")
+		}
 		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
 	}
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil

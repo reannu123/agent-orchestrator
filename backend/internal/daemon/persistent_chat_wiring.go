@@ -44,7 +44,9 @@ func persistentChatHostKeepSet(records []domain.SessionRecord, reviews []domain.
 		keep[string(rec.ID)] = struct{}{}
 	}
 	for _, review := range reviews {
-		keep["review-"+review.ID] = struct{}{}
+		if review.InterfaceMode != domain.ReviewerInterfaceTUI {
+			keep["review-"+review.ID] = struct{}{}
+		}
 	}
 	return keep
 }

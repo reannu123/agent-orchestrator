@@ -86,10 +86,14 @@ func (f *AccountFactory) Open(ctx context.Context, account ports.CodexAccountCon
 		return nil, fmt.Errorf("resolve Codex binary: %w", err)
 	}
 	args := []string{"app-server"}
+	env := map[string]string{"CODEX_HOME": account.Home}
 	if account.Managed {
 		args = []string{"-c", `cli_auth_credentials_store="file"`, "app-server"}
+		for _, name := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"} {
+			env[name] = ""
+		}
 	}
-	proc, err := f.spawn(ctx, bin, account.Home, envSlice(map[string]string{"CODEX_HOME": account.Home}), args)
+	proc, err := f.spawn(ctx, bin, account.Home, envSlice(env), args)
 	if err != nil {
 		return nil, fmt.Errorf("launch Codex account client: %w", err)
 	}
@@ -271,10 +275,14 @@ type accountClient struct {
 var _ ports.CodexAccountClient = (*accountClient)(nil)
 
 func (c *accountClient) Read(ctx context.Context, refreshToken bool) (ports.CodexAccountObservation, error) {
+	return readCodexAccount(ctx, c.conn, refreshToken)
+}
+
+func readCodexAccount(ctx context.Context, conn *conn, refreshToken bool) (ports.CodexAccountObservation, error) {
 	refresh := refreshToken
 	params := codexproto.GetAccountParams{RefreshToken: &refresh}
 	var response codexproto.GetAccountResponse
-	if err := c.conn.request(ctx, codexproto.MethodAccountRead, params, &response); err != nil {
+	if err := conn.request(ctx, codexproto.MethodAccountRead, params, &response); err != nil {
 		if isRevokedOAuthTokenError(err) {
 			return ports.CodexAccountObservation{}, ports.ErrCodexOAuthTokenRevoked
 		}

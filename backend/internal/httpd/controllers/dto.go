@@ -4437,6 +4437,8 @@ func capabilityNames(caps ports.ChatCapabilities) []string {
 // cannot change what another session in the project runs. A pass-only override
 // reviewer retires from the session's reviewer pane once its pass ends.
 type TriggerReviewRequest struct {
+	ReviewerAccountID  string                       `json:"reviewerAccountId,omitempty" description:"Enrolled managed Codex account ID for this Chat pass. Requires explicit model, effort, prUrl and expectedHeadSha."`
+	ExpectedHeadSHA    string                       `json:"expectedHeadSha,omitempty" description:"Full expected head SHA of prUrl for a bound review. Reject the trigger if the provider cannot confirm the head or it has changed."`
 	Harness            domain.ReviewerHarness       `json:"harness,omitempty" enum:"claude-code,codex,copilot,cursor,kilocode,opencode,opencode-v2,kiro,pi,agy,devin,droid,kimi,kimchi,muse,amp,aider,grok,crush,auggie,cline,autohand"`
 	AgentConfig        domain.AgentConfig           `json:"agentConfig,omitempty"`
 	InterfaceMode      domain.ReviewerInterfaceMode `json:"interfaceMode,omitempty" enum:"chat,tui"`
@@ -4449,6 +4451,27 @@ type TriggerReviewRequest struct {
 	RejectReviewedHead bool `json:"rejectReviewedHead,omitempty" description:"Return 409 instead of reusing when every open PR head is already being reviewed or already has a review."`
 	Rerun              bool `json:"rerun,omitempty" description:"Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A person's rerun reuses an active pass from the same reviewer; an agent's rerun returns 409 REVIEW_ALREADY_RUNNING instead."`
 	EnableAutoInject   bool `json:"enableAutoInject,omitempty" description:"Turn on the worker session's review auto-inject once a pass has started, so the reviewer's PR review comments reach the worker."`
+}
+
+// BoundReviewerAgentConfig selects the exact Codex Chat settings for this pass.
+type BoundReviewerAgentConfig struct {
+	Model  string `json:"model" minLength:"1"`
+	Effort string `json:"effort" minLength:"1"`
+}
+
+// TriggerBoundReviewRequest is required on the dedicated bound trigger route.
+type TriggerBoundReviewRequest struct {
+	ReviewerAccountID  string                       `json:"reviewerAccountId" minLength:"1" description:"Enrolled managed Codex account ID."`
+	ExpectedHeadSHA    string                       `json:"expectedHeadSha" pattern:"^[0-9a-fA-F]{40}$" description:"Full expected head SHA of the pull request."`
+	PRURL              string                       `json:"prUrl" format:"uri" minLength:"1"`
+	Harness            domain.ReviewerHarness       `json:"harness" enum:"codex"`
+	InterfaceMode      domain.ReviewerInterfaceMode `json:"interfaceMode" enum:"chat"`
+	AgentConfig        BoundReviewerAgentConfig     `json:"agentConfig"`
+	Source             string                       `json:"source,omitempty" enum:"manual,agent"`
+	RequesterSessionID domain.SessionID             `json:"requesterSessionId,omitempty"`
+	RejectReviewedHead bool                         `json:"rejectReviewedHead,omitempty"`
+	Rerun              bool                         `json:"rerun,omitempty"`
+	EnableAutoInject   bool                         `json:"enableAutoInject,omitempty"`
 }
 
 // ResolveReviewCommentRequest is the body of POST /api/v1/sessions/{sessionId}/reviews/comments/resolve.

@@ -23,6 +23,13 @@ var (
 	ErrAgentAccountDefaultUnusable  = errors.New("the default account is signed out or now holds another login")
 )
 
+// ReviewerAccountLaunch carries the managed environment and enrolled identity
+// to the reviewer connection. It is internal launch data.
+type ReviewerAccountLaunch struct {
+	Env   map[string]string
+	Email string
+}
+
 // AgentAccountProviderCLI reads and prepares one provider's CLI config
 // folders. home is empty for the computer's own folder. Implementations ask the
 // CLI itself; none of them reads a token.

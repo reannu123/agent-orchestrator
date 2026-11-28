@@ -54,7 +54,8 @@ type Store interface {
 	UpsertReview(ctx stdctx.Context, r domain.Review) error
 	ArchiveReviewsBySession(ctx stdctx.Context, workerID domain.SessionID, now time.Time) error
 	SetReviewInterfaceMode(ctx stdctx.Context, id string, mode domain.ReviewerInterfaceMode, updatedAt time.Time) (bool, error)
-	RestoreReviewLaunchState(ctx stdctx.Context, review domain.Review, now time.Time) (bool, error)
+	RestoreReviewLaunchState(ctx stdctx.Context, review domain.Review, conversation domain.ConversationRecord, now time.Time) (bool, error)
+	ConversationForReview(ctx stdctx.Context, reviewID string) (domain.ConversationRecord, error)
 	SettleReviewChatWork(ctx stdctx.Context, reviewID string, now time.Time) error
 	SetSessionReviewerConfig(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness, config domain.AgentConfig, updatedAt time.Time) (bool, error)
 	GetReviewBySession(ctx stdctx.Context, id domain.SessionID) (domain.Review, bool, error)
@@ -280,6 +281,8 @@ type RestoreReviewerResult struct {
 // TriggerOptions selects the reviewer, its surface, and the same-commit policy
 // for one trigger.
 type TriggerOptions struct {
+	ReviewerAccountID string
+	ExpectedHeadSHA   string
 	// Harness and Config override the resolved reviewer for this pass only.
 	Harness            domain.ReviewerHarness
 	Config             domain.AgentConfig
@@ -304,6 +307,49 @@ type TriggerOptions struct {
 	// the worker's branch just before this trigger and found none, so a
 	// no-PR error may say so.
 	BranchPRLookupFoundNone bool
+}
+
+var (
+	ErrReviewerAccountUnsupported = errors.New("explicit reviewer binding requires a managed Codex Chat reviewer with a model, effort, pull request and full expected head SHA")
+	ErrReviewerAccountUnavailable = errors.New("the enrolled reviewer account is unavailable")
+	ErrReviewHeadMismatch         = errors.New("the pull request no longer has the expected review head")
+)
+
+// ValidateBoundReviewer checks the explicit launch tuple without I/O.
+func (opts TriggerOptions) ValidateBoundReviewer() error {
+	sha := strings.TrimSpace(opts.ExpectedHeadSHA)
+	if strings.TrimSpace(opts.ReviewerAccountID) == "" ||
+		opts.Source == domain.ReviewTriggerAuto || opts.Harness != domain.ReviewerCodex ||
+		opts.InterfaceMode != domain.ReviewerInterfaceChat || strings.TrimSpace(opts.PRURL) == "" ||
+		strings.TrimSpace(opts.Config.Model) == "" || strings.TrimSpace(opts.Config.Effort) == "" ||
+		len(sha) != 40 || strings.Trim(sha, "0123456789abcdefABCDEF") != "" {
+		return ErrReviewerAccountUnsupported
+	}
+	return nil
+}
+
+var errFailedReplacementShutdown = errors.New(domain.ReviewReplacementShutdownPending)
+
+// retiredBoundReviewer marks a history-only row that requires a bound retry.
+const retiredBoundReviewer = "reviewer retired until an explicit bound trigger"
+
+type reviewerAccountResolver interface {
+	ResolveReviewerAccount(stdctx.Context, string) (ports.ReviewerAccountLaunch, error)
+}
+
+func (e *Engine) resolveReviewerAccount(ctx stdctx.Context, binding domain.ReviewerLaunchBinding) (ports.ReviewerAccountLaunch, error) {
+	resolver, ok := e.launcher.(reviewerAccountResolver)
+	if !ok || e.launcher.InterfaceMode(domain.ReviewerCodex) != domain.ReviewerInterfaceChat {
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnsupported
+	}
+	account, err := resolver.ResolveReviewerAccount(ctx, binding.AccountID)
+	if err != nil {
+		return ports.ReviewerAccountLaunch{}, err
+	}
+	if account.Env["CODEX_HOME"] == "" || strings.TrimSpace(account.Email) == "" {
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnavailable
+	}
+	return account, nil
 }
 
 // TriggerWithOptions starts reviews for every PR on the worker session that needs review.
@@ -339,6 +385,21 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	if source == domain.ReviewTriggerAuto && mode != "" {
 		return TriggerResult{}, fmt.Errorf("%w: automatic review cannot override interface mode", ErrInvalid)
+	}
+
+	binding := domain.ReviewerLaunchBinding{
+		AccountID: opts.ReviewerAccountID,
+		Model:     overrideConfig.Model,
+		Effort:    overrideConfig.Effort,
+	}
+	bound := binding.AccountID != ""
+	expectedSHA := strings.TrimSpace(opts.ExpectedHeadSHA)
+	if bound {
+		if err := opts.ValidateBoundReviewer(); err != nil {
+			return TriggerResult{}, err
+		}
+	} else if expectedSHA != "" {
+		return TriggerResult{}, ErrReviewerAccountUnsupported
 	}
 
 	// Serialise concurrent triggers for this worker so the idempotency check
@@ -408,6 +469,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if len(only) == 0 {
 			return TriggerResult{}, fmt.Errorf("%w: pull request %s is not tracked for worker %q", ErrNotFound, want, workerID)
 		}
+		if expectedSHA != "" && (len(only) != 1 || only[0].Closed || only[0].Merged || !strings.EqualFold(only[0].HeadSHA, expectedSHA)) {
+			return TriggerResult{}, ErrReviewHeadMismatch
+		}
 		prs = only
 	}
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
@@ -441,6 +505,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		config = mergeReviewerAgentConfig(config, overrideConfig)
 		hasConfigOverride = config != resolvedConfig
 	}
+	var reviewerAccount ports.ReviewerAccountLaunch
+	if bound {
+		config = domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}
+		reviewerAccount, err = e.resolveReviewerAccount(ctx, binding)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+	}
 	reviewRows, err := e.store.ListReviewsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
@@ -449,7 +521,19 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	if reviewRow.ControllerError == domain.ReviewReplacementShutdownPending {
+		if err := e.finishFailedReplacementShutdown(ctx, &reviewRow); err != nil {
+			return TriggerResult{}, err
+		}
+	}
+	if reviewRow.ControllerError == retiredBoundReviewer && !bound {
+		if source == domain.ReviewTriggerAuto {
+			return TriggerResult{SkipReason: "bound_reviewer_retired"}, nil
+		}
+		return TriggerResult{}, ErrReviewerAccountUnsupported
+	}
 	previousReview := reviewRow
+	bindingCheckpoint := bound || previousReview.LaunchBinding.AccountID != ""
 	selectedMode := mode
 	if selectedMode == "" && hasReview {
 		selectedMode = reviewRow.InterfaceMode
@@ -470,8 +554,8 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, err
 	}
 	modeChanging := hasReview && reviewRow.InterfaceMode != "" && reviewRow.InterfaceMode != selectedMode
-	secondOpinionOverride := hasConfigOverride || (modeChanging && mode != "")
-	if modeChanging {
+	secondOpinionOverride := hasConfigOverride || bound || (modeChanging && mode != "")
+	if modeChanging || bindingCheckpoint {
 		hasConfigOverride = true
 	}
 	// Settle any run the next reaper pass would end, so this
@@ -496,6 +580,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, fmt.Errorf("%w: %s is still stopping its previous review; try again in a few seconds", ErrReviewAlreadyRunning, harness)
 	}
 	hadRunningReviewer := HasRunningRun(runs, harness)
+	if hadRunningReviewer && (bound || reviewRow.LaunchBinding.AccountID != "") {
+		if source == domain.ReviewTriggerAuto {
+			return TriggerResult{SkipReason: "reviewer_running"}, nil
+		}
+		return TriggerResult{}, ErrReviewAlreadyRunning
+	}
 	reviews := Plan(prs, runs)
 	if source == domain.ReviewTriggerAuto || opts.Rerun {
 		planner := Plan
@@ -525,9 +615,23 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 
 	now := e.clock()
-	reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, domain.ActivityActive, now)
-	if err != nil {
-		return TriggerResult{}, err
+	if !hasReview && bindingCheckpoint {
+		// Keep the row retired for run history until the bound launch is
+		// checkpointed. An early failure must leave nothing for Restore.
+		reviewRow = domain.Review{
+			ID: e.newID(), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: harness,
+			InterfaceMode: domain.ReviewerInterfaceTUI, ReviewerActivityState: domain.ActivityExited,
+			ControllerError: retiredBoundReviewer, IsArchived: true, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+			return TriggerResult{}, err
+		}
+		previousReview = reviewRow
+	} else {
+		reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, domain.ActivityActive, now)
+		if err != nil {
+			return TriggerResult{}, err
+		}
 	}
 
 	var created []domain.ReviewRun
@@ -611,7 +715,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		reviews = replaceReviewLatestRun(reviews, reviewState.PRURL, reviewState.TargetSHA, run)
 	}
 	if len(created) == 0 && len(restarted) == 0 {
-		if modeChanging && mode == "" {
+		if modeChanging && mode == "" && reviewRow.LaunchBinding.AccountID == "" {
 			if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
 				return TriggerResult{}, err
 			}
@@ -630,7 +734,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.ProviderConversationID = ""
 			reviewRow.ControllerGeneration = ""
 		}
-		if opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
+		if bound || opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
 			return TriggerResult{}, nothingToReviewError(reviews, runs, harness, opts.Rerun, noOpenPR)
 		}
 		return TriggerResult{Run: firstReusableRun(reviews), ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: false, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
@@ -655,26 +759,43 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	previousHandleID := reviewRow.ReviewerHandleID
 	previousAgentSessionID := reviewRow.AgentSessionID
 	previousLaunchID := reviewRow.ReviewerLaunchID
+	var previousConversation domain.ConversationRecord
 	deferInitialMessage := modeChanging && previousHandleID != ""
 	handleID := ""
 	spawned := false
 	previousStopped := false
 	rollbackReplacement := func(cause error) error {
 		rollbackNow := e.clock()
+		replacementStopped := true
 		if handleID != "" {
-			if cleanupErr := e.launcher.Destroy(ctx, handleID); cleanupErr != nil {
+			cleanupCtx := ctx
+			if bindingCheckpoint {
+				// A failed request may already have lost its deadline. Stop the
+				// replacement before restoring ownership of the previous thread.
+				var cancel stdctx.CancelFunc
+				cleanupCtx, cancel = stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+			}
+			if cleanupErr := e.launcher.Destroy(cleanupCtx, handleID); cleanupErr != nil {
+				replacementStopped = false
 				cause = errors.Join(cause, fmt.Errorf("cleanup replacement reviewer: %w", cleanupErr))
 			}
 		}
 		rollbackCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if hasReview {
+		if bindingCheckpoint && !replacementStopped {
+			// The host may still own the replacement thread. Never publish
+			// the previous thread over that host, even if marking it fails.
+			if err := e.recordFailedReplacementShutdown(rollbackCtx, workerID, harness, handleID, rollbackNow); err != nil {
+				cause = errors.Join(cause, err)
+			}
+		} else if hasReview || bindingCheckpoint {
 			if previousStopped {
 				previousReview.ControllerGeneration = ""
 				previousReview.ReviewerActivityState = domain.ActivityExited
 			}
-			if previousReview.IsArchived || modeChanging || (hasConfigOverride && selectedMode == domain.ReviewerInterfaceChat) {
-				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, rollbackNow); rollbackErr != nil {
+			if previousReview.IsArchived || modeChanging || bindingCheckpoint || (hasConfigOverride && selectedMode == domain.ReviewerInterfaceChat) {
+				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, previousConversation, rollbackNow); rollbackErr != nil {
 					cause = errors.Join(cause, fmt.Errorf("restore previous reviewer surface: %w", rollbackErr))
 				} else if !ok {
 					cause = errors.Join(cause, fmt.Errorf("%w: reviewer %q", ErrNotFound, previousReview.ID))
@@ -722,11 +843,21 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		defer releaseHarness()
 		if err := e.launcher.Preflight(ctx, harness, worker.Metadata.WorkspacePath, selectedMode); err != nil {
+			if bound {
+				err = errors.New("bound reviewer Chat is not ready")
+			}
 			return TriggerResult{}, failRuns(domain.ReviewFailurePreflightFailed, fmt.Errorf("reviewer preflight: %w", err))
+		}
+		if bindingCheckpoint && hasReview && (previousReview.InterfaceMode == domain.ReviewerInterfaceChat || selectedMode == domain.ReviewerInterfaceChat) {
+			conversation, err := e.store.ConversationForReview(ctx, previousReview.ID)
+			if err != nil && !errors.Is(err, domain.ErrNoConversation) {
+				return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
+			}
+			previousConversation = conversation
 		}
 		// A review owns one Chat controller. Stop it while its durable fence
 		// still belongs to it before a config replacement claims a new epoch.
-		if hasConfigOverride && !modeChanging && selectedMode == domain.ReviewerInterfaceChat {
+		if hasConfigOverride && ((!modeChanging && selectedMode == domain.ReviewerInterfaceChat) || previousReview.LaunchBinding.AccountID != "") {
 			if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
 				return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
 			}
@@ -737,21 +868,44 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if err := e.markRunsRelaunching(ctx, restarted, launchID, config.Model); err != nil {
 			return TriggerResult{}, rollbackReplacement(err)
 		}
-		reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, launchAgentSessionID, launchID, "", now)
-		if err != nil {
-			return TriggerResult{}, rollbackReplacement(err)
-		}
-		if reviewRow.IsArchived {
-			// Chat must be active before its controller can claim ownership. Only
-			// reopen once launch work is due; rollback restores the archive on failure.
+		if bindingCheckpoint {
+			// Publish the new launch and its binding together. Recovery must
+			// never see this launch ID paired with the previous conversation.
+			reviewRow.InterfaceMode = selectedMode
+			reviewRow.ReviewerLaunchID = launchID
+			reviewRow.LaunchBinding = domain.ReviewerLaunchBinding{}
+			if bound {
+				reviewRow.LaunchBinding = binding
+			}
+			reviewRow.ReviewerHandleID = ""
+			reviewRow.AgentSessionID = ""
+			reviewRow.ProviderConversationID = ""
+			reviewRow.ControllerGeneration = ""
+			reviewRow.ControllerError = ""
 			reviewRow.IsArchived = false
 			reviewRow.ReviewerActivityState = domain.ActivityActive
-			if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+			if ok, err := e.store.RestoreReviewLaunchState(ctx, reviewRow, domain.ConversationRecord{}, now); err != nil {
+				return TriggerResult{}, rollbackReplacement(err)
+			} else if !ok {
+				return TriggerResult{}, rollbackReplacement(ErrNotFound)
+			}
+		} else {
+			reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, launchAgentSessionID, launchID, "", now)
+			if err != nil {
 				return TriggerResult{}, rollbackReplacement(err)
 			}
-		}
-		if err := e.setReviewerInterfaceMode(ctx, reviewRow.ID, selectedMode, now); err != nil {
-			return TriggerResult{}, rollbackReplacement(err)
+			if reviewRow.IsArchived {
+				// Chat must be active before its controller can claim ownership. Only
+				// reopen once launch work is due; rollback restores the archive on failure.
+				reviewRow.IsArchived = false
+				reviewRow.ReviewerActivityState = domain.ActivityActive
+				if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+					return TriggerResult{}, rollbackReplacement(err)
+				}
+			}
+			if err := e.setReviewerInterfaceMode(ctx, reviewRow.ID, selectedMode, now); err != nil {
+				return TriggerResult{}, rollbackReplacement(err)
+			}
 		}
 		projectEnv, err := e.projectEnv(ctx, worker.ProjectID)
 		if err != nil {
@@ -759,6 +913,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, launchAgentSessionID, launchID)
 		launchSpec.ProjectEnv = projectEnv
+		launchSpec.ReviewerAccount = reviewerAccount
 		launchSpec.InterfaceMode = selectedMode
 		launchSpec.DeferInitialMessage = deferInitialMessage
 		if selectedMode == domain.ReviewerInterfaceChat && !hasConfigOverride {
@@ -766,6 +921,11 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		launch, err := e.launcher.Spawn(ctx, launchSpec)
 		if err != nil {
+			if bindingCheckpoint && selectedMode == domain.ReviewerInterfaceChat {
+				// Spawn can fail after Chat starts, before it returns a handle.
+				// Confirm shutdown before restoring the prior thread.
+				handleID = reviewerChatHandlePrefix + launchSpec.ReviewSessionID
+			}
 			return TriggerResult{}, rollbackReplacement(fmt.Errorf("launch reviewer: %w", err))
 		}
 		handleID = launch.HandleID
@@ -786,9 +946,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, fmt.Errorf("notify reviewer: %w", err))
 		}
 	}
+	rollbackAfterSpawn := previousReview.IsArchived || modeChanging || bindingCheckpoint
 	for _, stale := range pendingSupersedes {
 		if err := e.supersedeOlderRuns(ctx, workerID, stale.prURL, stale.targetSHA); err != nil {
-			if previousReview.IsArchived || modeChanging {
+			if rollbackAfterSpawn {
 				return TriggerResult{}, rollbackReplacement(err)
 			}
 			if handleID != "" {
@@ -799,7 +960,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	if hasConfigOverride && persistedAgentSessionID == "" && reviewRow.ID != "" {
 		if _, err := e.store.UpdateReviewAgentSessionID(ctx, reviewRow.ID, ""); err != nil {
-			if previousReview.IsArchived || modeChanging {
+			if rollbackAfterSpawn {
 				return TriggerResult{}, rollbackReplacement(err)
 			}
 			if handleID != "" {
@@ -810,7 +971,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	reviewRow, err = e.upsertReview(ctx, worker, harness, handleID, persistedAgentSessionID, reviewRow.ReviewerLaunchID, "", now)
 	if err != nil {
-		if previousReview.IsArchived || modeChanging {
+		if rollbackAfterSpawn {
 			return TriggerResult{}, rollbackReplacement(err)
 		}
 		if handleID != "" {
@@ -820,7 +981,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	if hasConfigOverride && previousHandleID != "" && previousHandleID != handleID {
 		if err := e.launcher.Destroy(ctx, previousHandleID); err != nil {
-			if modeChanging {
+			if modeChanging || bindingCheckpoint {
 				return TriggerResult{}, rollbackReplacement(fmt.Errorf("destroy previous reviewer: %w", err))
 			}
 			if _, rollbackErr := e.upsertReview(ctx, worker, harness, previousHandleID, previousAgentSessionID, "", "", now); rollbackErr != nil {
@@ -849,6 +1010,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		created[i].ReviewID = reviewRow.ID
 		run, err := e.markRunRunning(ctx, created[i], []domain.ReviewRunStatus{domain.ReviewRunLaunching}, reviewRow.ReviewerLaunchID, startedAt)
 		if err != nil {
+			if bindingCheckpoint {
+				return TriggerResult{}, rollbackReplacement(err)
+			}
 			return TriggerResult{}, err
 		}
 		created[i] = run
@@ -858,11 +1022,17 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// A restarted pass keeps its row but is now served by the new launch.
 		run, err := e.markRunRunning(ctx, restarted[i], []domain.ReviewRunStatus{domain.ReviewRunLaunching, domain.ReviewRunRunning}, reviewRow.ReviewerLaunchID, startedAt)
 		if err != nil {
+			if bindingCheckpoint {
+				return TriggerResult{}, rollbackReplacement(err)
+			}
 			return TriggerResult{}, err
 		}
 		restarted[i] = run
 	}
 	if err := e.stopLateReviewer(ctx, reviewRow, handleID, spawned, append(append([]domain.ReviewRun{}, created...), restarted...)); err != nil {
+		if bindingCheckpoint {
+			return TriggerResult{}, rollbackReplacement(err)
+		}
 		return TriggerResult{}, err
 	}
 	if len(restarted) > 0 {
@@ -1033,7 +1203,7 @@ func (e *Engine) SwitchReviewer(
 		}
 	}
 	for _, row := range reviewRows {
-		if row.Harness != selected || !row.IsArchived {
+		if row.Harness != selected || !row.IsArchived || row.ControllerError == retiredBoundReviewer {
 			continue
 		}
 		row.IsArchived = false
@@ -1168,7 +1338,8 @@ func (e *Engine) RestoreReviewer(ctx stdctx.Context, workerID domain.SessionID) 
 	return e.restoreReviewerLocked(ctx, workerID, worker, harness, config)
 }
 
-// RecoverChatReviewers restores each durable chat reviewer by its persisted
+// RecoverChatReviewers retries pending replacement shutdowns and restores
+// each durable Chat reviewer by its persisted
 // review row. It must not re-resolve the worker's current reviewer preference:
 // that preference may have changed since this particular reviewer started.
 func (e *Engine) RecoverChatReviewers(ctx stdctx.Context) error {
@@ -1179,8 +1350,10 @@ func (e *Engine) RecoverChatReviewers(ctx stdctx.Context) error {
 	var recoveryErrors []error
 	for _, review := range reviews {
 		if _, restoreErr := e.restoreRecoverableChatReviewer(ctx, review); restoreErr != nil {
-			if _, recordErr := e.store.RecordReviewChatControllerError(ctx, review.ID, restoreErr.Error(), e.clock()); recordErr != nil {
-				recoveryErrors = append(recoveryErrors, fmt.Errorf("record reviewer %s recovery error: %w", review.ID, recordErr))
+			if !errors.Is(restoreErr, errFailedReplacementShutdown) {
+				if _, recordErr := e.store.RecordReviewChatControllerError(ctx, review.ID, restoreErr.Error(), e.clock()); recordErr != nil {
+					recoveryErrors = append(recoveryErrors, fmt.Errorf("record reviewer %s recovery error: %w", review.ID, recordErr))
+				}
 			}
 			recoveryErrors = append(recoveryErrors, fmt.Errorf("recover reviewer %s: %w", review.ID, restoreErr))
 		}
@@ -1199,6 +1372,9 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 		return RestoreReviewerResult{}, nil
 	}
 	review = current
+	if review.ControllerError == domain.ReviewReplacementShutdownPending {
+		return RestoreReviewerResult{}, e.finishFailedReplacementShutdown(ctx, &review)
+	}
 	worker, ok, err := e.sessions.GetSession(ctx, review.SessionID)
 	if err != nil {
 		return RestoreReviewerResult{}, err
@@ -1217,6 +1393,25 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 }
 
 func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker domain.SessionRecord, review domain.Review, previousRuns []domain.ReviewRun) (RestoreReviewerResult, error) {
+	if review.ControllerError == domain.ReviewReplacementShutdownPending {
+		return RestoreReviewerResult{}, e.finishFailedReplacementShutdown(ctx, &review)
+	}
+	var reviewerAccount ports.ReviewerAccountLaunch
+	var config domain.AgentConfig
+	if binding := review.LaunchBinding; binding.AccountID != "" {
+		if review.Harness != domain.ReviewerCodex || review.InterfaceMode != domain.ReviewerInterfaceChat || binding.Model == "" || binding.Effort == "" {
+			return RestoreReviewerResult{}, ErrReviewerAccountUnsupported
+		}
+		if review.ProviderConversationID == "" {
+			return RestoreReviewerResult{}, errors.New("bound reviewer has no persisted Chat conversation to restore")
+		}
+		var err error
+		reviewerAccount, err = e.resolveReviewerAccount(ctx, binding)
+		if err != nil {
+			return RestoreReviewerResult{}, err
+		}
+		config = domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}
+	}
 	if review.ReviewerHandleID != "" {
 		alive, err := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
 		if err != nil {
@@ -1253,7 +1448,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 		return RestoreReviewerResult{}, err
 	}
 	defer releaseHarness()
-	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
+	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, ReviewerAccount: reviewerAccount, AgentConfig: config, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
 	if err != nil {
 		return RestoreReviewerResult{}, fmt.Errorf("restore reviewer: %w", err)
 	}
@@ -1305,6 +1500,9 @@ func (e *Engine) restoreReviewerLocked(
 	}
 	if hasReview && reviewRow.IsArchived {
 		return RestoreReviewerResult{}, nil
+	}
+	if hasReview && (reviewRow.LaunchBinding.AccountID != "" || reviewRow.ControllerError == domain.ReviewReplacementShutdownPending) {
+		return e.restorePersistedChatReviewerLocked(ctx, worker, reviewRow, reviewRunsForReview(runs, reviewRow.ID))
 	}
 	previousRuns := reviewRunsForHarness(runs, harness)
 	if !hasReview && len(previousRuns) == 0 {
@@ -1665,7 +1863,7 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 		retired.ReviewerLaunchID = ""
 		retired.ControllerGeneration = ""
 		retired.ReviewerActivityState = domain.ActivityExited
-		if _, err := e.store.RestoreReviewLaunchState(ctx, retired, e.clock()); err != nil {
+		if _, err := e.store.RestoreReviewLaunchState(ctx, retired, domain.ConversationRecord{}, e.clock()); err != nil {
 			return SessionReviews{}, err
 		}
 		if row.ID == reviewRow.ID {
@@ -2136,6 +2334,7 @@ func (e *Engine) upsertReview(ctx stdctx.Context, worker domain.SessionRecord, h
 		review.ProviderConversationID = existing.ProviderConversationID
 		review.ControllerGeneration = existing.ControllerGeneration
 		review.ControllerError = existing.ControllerError
+		review.LaunchBinding = existing.LaunchBinding
 	}
 	if err := e.store.UpsertReview(ctx, review); err != nil {
 		return domain.Review{}, err
@@ -2151,6 +2350,56 @@ func (e *Engine) setReviewerInterfaceMode(ctx stdctx.Context, reviewID string, m
 	if !ok {
 		return fmt.Errorf("%w: reviewer %q", ErrNotFound, reviewID)
 	}
+	return nil
+}
+
+func (e *Engine) recordFailedReplacementShutdown(ctx stdctx.Context, workerID domain.SessionID, harness domain.ReviewerHarness, handleID string, now time.Time) error {
+	review, found, err := e.store.GetReviewBySessionAndHarness(ctx, workerID, harness)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrNotFound
+	}
+	review.ReviewerHandleID = handleID
+	review.ControllerError = domain.ReviewReplacementShutdownPending
+	if ok, err := e.store.RestoreReviewLaunchState(ctx, review, domain.ConversationRecord{}, now); err != nil {
+		return err
+	} else if !ok {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// finishFailedReplacementShutdown proves the failed host stopped before its
+// checkpoint is retired. The rollback snapshot was local to the failed trigger,
+// so recovery leaves history intact and requires a new pass.
+func (e *Engine) finishFailedReplacementShutdown(ctx stdctx.Context, review *domain.Review) error {
+	var err error
+	if review.InterfaceMode == domain.ReviewerInterfaceChat {
+		err = e.stopReviewChatWork(ctx, *review)
+	} else {
+		err = e.launcher.Destroy(ctx, review.ReviewerHandleID)
+	}
+	if err != nil {
+		return errors.Join(errFailedReplacementShutdown, err)
+	}
+	retired := *review
+	retired.IsArchived = true
+	retired.ReviewerActivityState = domain.ActivityExited
+	retired.ReviewerHandleID = ""
+	retired.ReviewerLaunchID = ""
+	retired.AgentSessionID = ""
+	retired.ProviderConversationID = ""
+	retired.ControllerGeneration = ""
+	retired.ControllerError = ""
+	retired.LaunchBinding = domain.ReviewerLaunchBinding{}
+	if ok, err := e.store.RestoreReviewLaunchState(ctx, retired, domain.ConversationRecord{}, e.clock()); err != nil {
+		return errors.Join(errFailedReplacementShutdown, err)
+	} else if !ok {
+		return errors.Join(errFailedReplacementShutdown, ErrNotFound)
+	}
+	*review = retired
 	return nil
 }
 

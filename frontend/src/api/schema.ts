@@ -4403,6 +4403,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/reviews/trigger-bound": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Trigger a PR review with an explicitly bound Codex Chat account */
+        post: operations["triggerBoundReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/rollback": {
         parameters: {
             query?: never;
@@ -5825,6 +5842,10 @@ export interface components {
             settings: components["schemas"]["AwakeSettings"];
             /** Format: date-time */
             startedAt?: null | string;
+        };
+        BoundReviewerAgentConfig: {
+            effort: string;
+            model: string;
         };
         BrowserCommandRequest: {
             action: string;
@@ -9301,10 +9322,31 @@ export interface components {
             provider?: "github" | "gitlab";
             repo?: string;
         };
+        TriggerBoundReviewRequest: {
+            agentConfig: components["schemas"]["BoundReviewerAgentConfig"];
+            enableAutoInject?: boolean;
+            /** @description Full expected head SHA of the pull request. */
+            expectedHeadSha: string;
+            /** @enum {string} */
+            harness: "codex";
+            /** @enum {string} */
+            interfaceMode: "chat";
+            /** Format: uri */
+            prUrl: string;
+            rejectReviewedHead?: boolean;
+            requesterSessionId?: string;
+            rerun?: boolean;
+            /** @description Enrolled managed Codex account ID. */
+            reviewerAccountId: string;
+            /** @enum {string} */
+            source?: "manual" | "agent";
+        };
         TriggerReviewRequest: {
             agentConfig?: components["schemas"]["AgentConfig"];
             /** @description Turn on the worker session's review auto-inject once a pass has started, so the reviewer's PR review comments reach the worker. */
             enableAutoInject?: boolean;
+            /** @description Full expected head SHA of prUrl for a bound review. Reject the trigger if the provider cannot confirm the head or it has changed. */
+            expectedHeadSha?: string;
             /** @enum {string} */
             harness?: "claude-code" | "codex" | "copilot" | "cursor" | "kilocode" | "opencode" | "opencode-v2" | "kiro" | "pi" | "agy" | "devin" | "droid" | "kimi" | "kimchi" | "muse" | "amp" | "aider" | "grok" | "crush" | "auggie" | "cline" | "autohand";
             /** @enum {string} */
@@ -9317,6 +9359,8 @@ export interface components {
             requesterSessionId?: string;
             /** @description Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A person's rerun reuses an active pass from the same reviewer; an agent's rerun returns 409 REVIEW_ALREADY_RUNNING instead. */
             rerun?: boolean;
+            /** @description Enrolled managed Codex account ID for this Chat pass. Requires explicit model, effort, prUrl and expectedHeadSha. */
+            reviewerAccountId?: string;
             /**
              * @description Who requested the pass: manual (a person, the default) or agent (an AO session through the CLI).
              * @enum {string}
@@ -26159,6 +26203,87 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    triggerBoundReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerBoundReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerReviewResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -13,6 +13,10 @@ import (
 // instead of surfacing a raw storage error after a reviewer may have launched.
 var ErrDuplicateReviewRun = errors.New("domain: review run already exists for session and target sha")
 
+// ReviewReplacementShutdownPending is the persisted controller error that
+// fences a failed replacement until its shutdown can be confirmed.
+const ReviewReplacementShutdownPending = "failed replacement reviewer shutdown is pending"
+
 // Review is the per-worker, per-reviewer-harness code-review record. A repeat
 // trigger for the same harness reuses this row; the per-pass facts live on
 // ReviewRun.
@@ -44,6 +48,15 @@ type Review struct {
 
 	// IsArchived retires the reviewer surface without deleting its history.
 	IsArchived bool `json:"-"`
+	// LaunchBinding is the explicit account and settings of this Chat launch.
+	LaunchBinding ReviewerLaunchBinding `json:"-"`
+}
+
+// ReviewerLaunchBinding identifies a managed Codex account and its pinned settings.
+type ReviewerLaunchBinding struct {
+	AccountID string
+	Model     string
+	Effort    string
 }
 
 // ReviewerInterfaceMode selects the durable UI surface for a reviewer.
