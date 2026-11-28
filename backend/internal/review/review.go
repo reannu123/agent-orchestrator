@@ -603,6 +603,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	if !hasReview && bindingCheckpoint {
+		// Keep the row for run history, but retire the first launch if its
+		// checkpoint never becomes a usable reviewer.
+		previousReview = reviewRow
+		previousReview.IsArchived = true
+		previousReview.ReviewerActivityState = domain.ActivityExited
+	}
 
 	var created []domain.ReviewRun
 	type staleSupersede struct {
@@ -751,7 +758,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		rollbackCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if hasReview {
+		if hasReview || bindingCheckpoint {
 			if previousStopped {
 				previousReview.ControllerGeneration = ""
 				previousReview.ReviewerActivityState = domain.ActivityExited

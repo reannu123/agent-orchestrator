@@ -16,12 +16,16 @@ import (
 type boundReviewChat struct {
 	sqliteReviewChatController
 	beforeStart func(ReviewerChatStart)
+	startErr    error
 	alive       bool
 	stopCount   int
 }
 
 func (c *boundReviewChat) StartReviewChat(ctx context.Context, cfg ReviewerChatStart) (string, error) {
 	c.beforeStart(cfg)
+	if c.startErr != nil {
+		return "", c.startErr
+	}
 	providerID, err := c.sqliteReviewChatController.StartReviewChat(ctx, cfg)
 	if err != nil {
 		return "", err
@@ -253,5 +257,65 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 				t.Fatalf("replacement run was not settled: %+v, %v", runs, err)
 			}
 		})
+	}
+}
+
+func TestBoundReviewerFirstLaunchFailureRetiresCheckpointAndAllowsRetry(t *testing.T) {
+	ctx := context.Background()
+	store := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	worker.ReviewerHarness = domain.ReviewerCodex
+	seedReviewWorker(t, store, worker)
+	sha := strings.Repeat("a", 40)
+	binding := domain.ReviewerLaunchBinding{AccountID: "enrolled-reviewer", Model: "gpt-6.2-sol", Effort: "low"}
+	opts := TriggerOptions{
+		Harness: domain.ReviewerCodex, InterfaceMode: domain.ReviewerInterfaceChat,
+		PRURL: "https://github.com/o/r/pull/1", ExpectedHeadSHA: sha, ReviewerAccountID: binding.AccountID,
+		Config: domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}, RejectReviewedHead: true,
+	}
+	chat := &boundReviewChat{
+		sqliteReviewChatController: sqliteReviewChatController{store: store},
+		startErr:                   ports.ErrChatReviewerAccountMismatch,
+	}
+	attempts := 0
+	chat.beforeStart = func(cfg ReviewerChatStart) {
+		attempts++
+		row, found, err := store.GetReviewByID(ctx, cfg.ReviewID)
+		if err != nil || !found || row.IsArchived || row.LaunchBinding != binding ||
+			row.ReviewerLaunchID == "" || row.ProviderConversationID != "" {
+			t.Fatalf("first launch was not checkpointed before Chat start: %+v, %v", row, err)
+		}
+	}
+	resolve := func(context.Context, string) (ports.ReviewerAccountLaunch, error) {
+		return ports.ReviewerAccountLaunch{
+			Env: map[string]string{"CODEX_HOME": "/accounts/reviewer"}, Email: "reviewer@example.test",
+		}, nil
+	}
+	launcher := NewLauncher(singleReviewerResolver{reviewer: codexreview.New()}, nil, t.TempDir(),
+		WithReviewerChat(chat), WithReviewerAccountEnv(resolve))
+	engine := New(Deps{Store: store, Sessions: store, PRs: prAt(sha), Launcher: launcher})
+
+	if _, err := engine.TriggerWithOptions(ctx, worker.ID, opts); !errors.Is(err, ErrReviewerAccountUnavailable) {
+		t.Fatalf("first launch error = %v, want unavailable account", err)
+	}
+	retired, found, err := store.GetReviewBySessionAndHarness(ctx, worker.ID, domain.ReviewerCodex)
+	if err != nil || !found || !retired.IsArchived || retired.ReviewerActivityState != domain.ActivityExited ||
+		retired.LaunchBinding != (domain.ReviewerLaunchBinding{}) || retired.ReviewerLaunchID != "" ||
+		retired.ProviderConversationID != "" || retired.ControllerGeneration != "" || retired.ReviewerHandleID != "" {
+		t.Fatalf("first launch checkpoint was not retired: %+v, %v", retired, err)
+	}
+	runs, err := store.ListReviewRunsBySession(ctx, worker.ID)
+	if err != nil || len(runs) != 1 || runs[0].Status != domain.ReviewRunFailed ||
+		runs[0].FailureReason != domain.ReviewFailureLaunchFailed {
+		t.Fatalf("first launch failure was not recorded: %+v, %v", runs, err)
+	}
+	if result, err := engine.RestoreReviewer(ctx, worker.ID); err != nil || result.Restored || attempts != 1 {
+		t.Fatalf("restore tried to reopen the retired reviewer: %+v, %v", result, err)
+	}
+
+	chat.startErr = nil
+	result, err := engine.TriggerWithOptions(ctx, worker.ID, opts)
+	if err != nil || !result.Created || !chat.alive || attempts != 2 || result.Run.ReviewID != retired.ID {
+		t.Fatalf("explicit retry did not reopen the reviewer: %+v, %v", result, err)
 	}
 }
