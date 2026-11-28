@@ -4453,6 +4453,27 @@ type TriggerReviewRequest struct {
 	EnableAutoInject   bool `json:"enableAutoInject,omitempty" description:"Turn on the worker session's review auto-inject once a pass has started, so the reviewer's PR review comments reach the worker."`
 }
 
+// BoundReviewerAgentConfig selects the exact Codex Chat settings for this pass.
+type BoundReviewerAgentConfig struct {
+	Model  string `json:"model" minLength:"1"`
+	Effort string `json:"effort" minLength:"1"`
+}
+
+// TriggerBoundReviewRequest is required on the dedicated bound trigger route.
+type TriggerBoundReviewRequest struct {
+	ReviewerAccountID  string                       `json:"reviewerAccountId" minLength:"1" description:"Enrolled managed Codex account ID."`
+	ExpectedHeadSHA    string                       `json:"expectedHeadSha" pattern:"^[0-9a-fA-F]{40}$" description:"Full expected head SHA of the pull request."`
+	PRURL              string                       `json:"prUrl" format:"uri" minLength:"1"`
+	Harness            domain.ReviewerHarness       `json:"harness" enum:"codex"`
+	InterfaceMode      domain.ReviewerInterfaceMode `json:"interfaceMode" enum:"chat"`
+	AgentConfig        BoundReviewerAgentConfig     `json:"agentConfig"`
+	Source             string                       `json:"source,omitempty" enum:"manual,agent"`
+	RequesterSessionID domain.SessionID             `json:"requesterSessionId,omitempty"`
+	RejectReviewedHead bool                         `json:"rejectReviewedHead,omitempty"`
+	Rerun              bool                         `json:"rerun,omitempty"`
+	EnableAutoInject   bool                         `json:"enableAutoInject,omitempty"`
+}
+
 // ResolveReviewCommentRequest is the body of POST /api/v1/sessions/{sessionId}/reviews/comments/resolve.
 type ResolveReviewCommentRequest struct {
 	PullRequestURL string `json:"pullRequestUrl,omitempty" description:"Tracked pull request URL. Required when the session has multiple PRs."`

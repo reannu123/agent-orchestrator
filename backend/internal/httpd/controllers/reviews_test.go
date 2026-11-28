@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -597,5 +600,118 @@ func TestReviewTriggerRejectsEmptyExplicitBinding(t *testing.T) {
 				t.Fatal("invalid binding reached the review service")
 			}
 		})
+	}
+}
+
+const (
+	boundReviewRoute = "/api/v1/sessions/mer-1/reviews/trigger-bound"
+	boundReviewSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	boundReviewBody  = `{"harness":"codex","interfaceMode":"chat","reviewerAccountId":"enrolled-reviewer","expectedHeadSha":"` + boundReviewSHA + `","prUrl":"https://github.com/o/r/pull/1","agentConfig":{"model":"gpt-6.2-sol","effort":"low"},"rejectReviewedHead":true,"enableAutoInject":false}`
+)
+
+func TestBoundReviewRouteDispatchesExplicitTuple(t *testing.T) {
+	run := domain.ReviewRun{ID: "bound-run", TargetSHA: boundReviewSHA, ReviewerModel: "gpt-6.2-sol"}
+	svc := &fakeReviewService{trigger: reviewcore.TriggerResult{Created: true, Run: run, Runs: []domain.ReviewRun{run}}}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "POST", boundReviewRoute, boundReviewBody)
+	if status != http.StatusCreated {
+		t.Fatalf("trigger status=%d body=%s", status, body)
+	}
+	req := svc.triggerRequest
+	if req.ReviewerAccountID != "enrolled-reviewer" || req.ExpectedHeadSHA != boundReviewSHA ||
+		req.Harness != domain.ReviewerCodex || req.InterfaceMode != domain.ReviewerInterfaceChat ||
+		req.Config.Model != "gpt-6.2-sol" || req.Config.Effort != "low" ||
+		req.PRURL != "https://github.com/o/r/pull/1" || !req.RejectReviewedHead || req.EnableAutoInject {
+		t.Fatalf("unexpected trigger request: %+v", req)
+	}
+	var response controllers.TriggerReviewResponse
+	mustJSON(t, body, &response)
+	if !response.Created || len(response.Runs) != 1 || response.Runs[0].ID != run.ID || response.Runs[0].TargetSHA != run.TargetSHA {
+		t.Fatalf("unexpected trigger response: %s", body)
+	}
+	if strings.Contains(string(body), `"reviewerModel"`) {
+		t.Fatal("internal reviewer model unexpectedly appeared in the launch response")
+	}
+}
+
+func TestBoundReviewRouteRejectsMalformedBindingsBeforeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		field  string
+		value  string // Empty means omission.
+		status int
+	}{
+		{"missing account", "reviewerAccountId", "", http.StatusUnprocessableEntity},
+		{"null account", "reviewerAccountId", "null", http.StatusUnprocessableEntity},
+		{"wrong account type", "reviewerAccountId", "42", http.StatusBadRequest},
+		{"missing SHA", "expectedHeadSha", "", http.StatusUnprocessableEntity},
+		{"malformed SHA", "expectedHeadSha", `"not-a-sha"`, http.StatusUnprocessableEntity},
+		{"relative PR URL", "prUrl", `"/pull/1"`, http.StatusUnprocessableEntity},
+		{"wrong harness", "harness", `"claude-code"`, http.StatusUnprocessableEntity},
+		{"wrong surface", "interfaceMode", `"tui"`, http.StatusUnprocessableEntity},
+		{"missing model", "agentConfig", `{"effort":"low"}`, http.StatusUnprocessableEntity},
+		{"missing effort", "agentConfig", `{"model":"gpt-6.2-sol"}`, http.StatusUnprocessableEntity},
+		{"unknown field", "unexpected", `true`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			mustJSON(t, []byte(boundReviewBody), &fields)
+			if tc.value == "" {
+				delete(fields, tc.field)
+			} else {
+				fields[tc.field] = json.RawMessage(tc.value)
+			}
+			payload, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := &fakeReviewService{}
+			srv := newReviewTestServer(t, svc)
+			body, status, _ := doRequest(t, srv, "POST", boundReviewRoute, string(payload))
+			code := "REVIEW_ACCOUNT_UNSUPPORTED"
+			if tc.status == http.StatusBadRequest {
+				code = "INVALID_JSON"
+			}
+			assertErrorCode(t, body, status, tc.status, code)
+			if svc.triggeredHarness != "" {
+				t.Fatal("invalid request reached the review service")
+			}
+		})
+	}
+	for _, payload := range []string{"", boundReviewBody + "{}"} {
+		svc := &fakeReviewService{}
+		srv := newReviewTestServer(t, svc)
+		body, status, _ := doRequest(t, srv, "POST", boundReviewRoute, payload)
+		assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
+		if svc.triggeredHarness != "" {
+			t.Fatal("malformed JSON reached the review service")
+		}
+	}
+}
+
+func TestBoundReviewRouteCannotDispatchOnLegacyRouter(t *testing.T) {
+	legacy := chi.NewRouter()
+	legacy.Post("/api/v1/sessions/{sessionId}/reviews/trigger", func(w http.ResponseWriter, r *http.Request) {
+		// The old decoder ignores all unfamiliar fields on the shared route.
+		var body struct {
+			Harness string `json:"harness"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Harness != "codex" {
+			t.Fatalf("invalid fixture: %v", err)
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	request := httptest.NewRequest(http.MethodPost, boundReviewRoute, strings.NewReader(boundReviewBody))
+	recorder := httptest.NewRecorder()
+	legacy.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("bound trigger reached legacy server: %d", recorder.Code)
+	}
+	// Prove that the same body would be accepted under the old shared URL.
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mer-1/reviews/trigger", strings.NewReader(boundReviewBody))
+	recorder = httptest.NewRecorder()
+	legacy.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("legacy route fixture did not accept the body: %d", recorder.Code)
 	}
 }

@@ -3,7 +3,9 @@ package controllers
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -108,6 +110,7 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
+	r.Post("/sessions/{sessionId}/reviews/trigger-bound", c.triggerBound)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
 	r.Post("/sessions/{sessionId}/reviews/comments/resolve", c.resolveComment)
 	r.Post("/sessions/{sessionId}/reviews/cancel", c.cancel)
@@ -206,6 +209,44 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	c.triggerRequested(w, r, in.TriggerReviewRequest)
+}
+
+func (c *ReviewsController) triggerBound(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/reviews/trigger-bound")
+		return
+	}
+	var in TriggerBoundReviewRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&in); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	config := domain.AgentConfig{Model: in.AgentConfig.Model, Effort: in.AgentConfig.Effort}
+	prURL, err := url.Parse(strings.TrimSpace(in.PRURL))
+	if err != nil || prURL == nil || prURL.Host == "" || (prURL.Scheme != "https" && prURL.Scheme != "http") || prURL.User != nil {
+		writeReviewError(w, r, reviewsvc.ErrReviewerAccountUnsupported)
+		return
+	}
+	opts := reviewcore.TriggerOptions{
+		ReviewerAccountID: in.ReviewerAccountID, ExpectedHeadSHA: in.ExpectedHeadSHA,
+		Harness: in.Harness, InterfaceMode: in.InterfaceMode, Config: config, PRURL: in.PRURL,
+	}
+	if err := opts.ValidateBoundReviewer(); err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	c.triggerRequested(w, r, TriggerReviewRequest{
+		ReviewerAccountID: in.ReviewerAccountID, ExpectedHeadSHA: in.ExpectedHeadSHA,
+		Harness: in.Harness, InterfaceMode: in.InterfaceMode, AgentConfig: config, PRURL: in.PRURL,
+		Source: in.Source, RequesterSessionID: in.RequesterSessionID,
+		RejectReviewedHead: in.RejectReviewedHead, Rerun: in.Rerun, EnableAutoInject: in.EnableAutoInject,
+	})
+}
+
+func (c *ReviewsController) triggerRequested(w http.ResponseWriter, r *http.Request, in TriggerReviewRequest) {
 	res, err := c.Svc.TriggerRequested(r.Context(), sessionID(r), reviewsvc.TriggerRequest{
 		ReviewerAccountID:  in.ReviewerAccountID,
 		ExpectedHeadSHA:    in.ExpectedHeadSHA,

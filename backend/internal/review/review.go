@@ -314,6 +314,19 @@ var (
 	ErrReviewHeadMismatch         = errors.New("the pull request no longer has the expected review head")
 )
 
+// ValidateBoundReviewer checks the explicit launch tuple without I/O.
+func (opts TriggerOptions) ValidateBoundReviewer() error {
+	sha := strings.TrimSpace(opts.ExpectedHeadSHA)
+	if strings.TrimSpace(opts.ReviewerAccountID) == "" ||
+		opts.Source == domain.ReviewTriggerAuto || opts.Harness != domain.ReviewerCodex ||
+		opts.InterfaceMode != domain.ReviewerInterfaceChat || strings.TrimSpace(opts.PRURL) == "" ||
+		strings.TrimSpace(opts.Config.Model) == "" || strings.TrimSpace(opts.Config.Effort) == "" ||
+		len(sha) != 40 || strings.Trim(sha, "0123456789abcdefABCDEF") != "" {
+		return ErrReviewerAccountUnsupported
+	}
+	return nil
+}
+
 type reviewerAccountResolver interface {
 	ResolveReviewerAccount(stdctx.Context, string) (map[string]string, error)
 }
@@ -376,11 +389,8 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	bound := binding.AccountID != ""
 	expectedSHA := strings.TrimSpace(opts.ExpectedHeadSHA)
 	if bound {
-		if source == domain.ReviewTriggerAuto || override != domain.ReviewerCodex ||
-			mode != domain.ReviewerInterfaceChat || strings.TrimSpace(opts.PRURL) == "" ||
-			strings.TrimSpace(binding.Model) == "" || strings.TrimSpace(binding.Effort) == "" ||
-			len(expectedSHA) != 40 || strings.Trim(expectedSHA, "0123456789abcdefABCDEF") != "" {
-			return TriggerResult{}, ErrReviewerAccountUnsupported
+		if err := opts.ValidateBoundReviewer(); err != nil {
+			return TriggerResult{}, err
 		}
 	} else if expectedSHA != "" {
 		return TriggerResult{}, ErrReviewerAccountUnsupported
