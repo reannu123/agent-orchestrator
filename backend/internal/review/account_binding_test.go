@@ -373,7 +373,7 @@ func TestBoundReviewerFirstLaunchFailureRetiresCheckpointAndAllowsRetry(t *testi
 			ctx := context.Background()
 			store := newSQLiteReviewStore(t)
 			worker := liveWorker()
-			worker.ReviewerHarness = domain.ReviewerCodex
+			worker.ReviewerHarness = domain.ReviewerClaudeCode
 			seedReviewWorker(t, store, worker)
 			sha := strings.Repeat("a", 40)
 			binding := domain.ReviewerLaunchBinding{AccountID: "enrolled-reviewer", Model: "gpt-6.2-sol", Effort: "low"}
@@ -401,7 +401,8 @@ func TestBoundReviewerFirstLaunchFailureRetiresCheckpointAndAllowsRetry(t *testi
 					Env: map[string]string{"CODEX_HOME": "/accounts/reviewer"}, Email: "reviewer@example.test",
 				}, nil
 			}
-			launcher := NewLauncher(singleReviewerResolver{reviewer: codexreview.New()}, nil, t.TempDir(),
+			runtime := &fakeRuntime{}
+			launcher := NewLauncher(singleReviewerResolver{reviewer: codexreview.New()}, runtime, t.TempDir(),
 				WithReviewerChat(chat), WithReviewerAccountEnv(resolve))
 			engine := New(Deps{Store: store, Sessions: store, PRs: prAt(sha), Launcher: launcher})
 
@@ -419,8 +420,21 @@ func TestBoundReviewerFirstLaunchFailureRetiresCheckpointAndAllowsRetry(t *testi
 				runs[0].FailureReason != tc.wantReason {
 				t.Fatalf("first launch failure was not recorded: %+v, %v", runs, err)
 			}
+			if _, err := engine.SwitchReviewer(ctx, worker.ID, domain.ReviewerCodex, domain.AgentConfig{}); err != nil {
+				t.Fatalf("configure Codex after failed bound launch: %v", err)
+			}
+			configured, found, err := store.GetReviewByID(ctx, retired.ID)
+			if err != nil || !found || !configured.IsArchived || configured.ControllerError != retiredBoundReviewer ||
+				runtime.created || attempts != tc.attempts {
+				t.Fatalf("configuring Codex reopened the failed reviewer: %+v, %v", configured, err)
+			}
+
 			if result, err := engine.RestoreReviewer(ctx, worker.ID); err != nil || result.Restored || attempts != tc.attempts {
 				t.Fatalf("restore tried to reopen the retired reviewer: %+v, %v", result, err)
+			}
+
+			if _, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{}); !errors.Is(err, ErrReviewerAccountUnsupported) || runtime.created {
+				t.Fatalf("unbound trigger reopened the failed reviewer: %v", err)
 			}
 
 			chat.preflightErr, chat.startErr = nil, nil

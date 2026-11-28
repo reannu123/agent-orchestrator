@@ -330,6 +330,9 @@ func (opts TriggerOptions) ValidateBoundReviewer() error {
 
 var errFailedReplacementShutdown = errors.New(domain.ReviewReplacementShutdownPending)
 
+// retiredBoundReviewer marks a history-only row that requires a bound retry.
+const retiredBoundReviewer = "reviewer retired until an explicit bound trigger"
+
 type reviewerAccountResolver interface {
 	ResolveReviewerAccount(stdctx.Context, string) (ports.ReviewerAccountLaunch, error)
 }
@@ -523,6 +526,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, err
 		}
 	}
+	if reviewRow.ControllerError == retiredBoundReviewer && !bound {
+		if source == domain.ReviewTriggerAuto {
+			return TriggerResult{SkipReason: "bound_reviewer_retired"}, nil
+		}
+		return TriggerResult{}, ErrReviewerAccountUnsupported
+	}
 	previousReview := reviewRow
 	bindingCheckpoint := bound || previousReview.LaunchBinding.AccountID != ""
 	selectedMode := mode
@@ -612,7 +621,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		reviewRow = domain.Review{
 			ID: e.newID(), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: harness,
 			InterfaceMode: domain.ReviewerInterfaceTUI, ReviewerActivityState: domain.ActivityExited,
-			IsArchived: true, CreatedAt: now, UpdatedAt: now,
+			ControllerError: retiredBoundReviewer, IsArchived: true, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
 			return TriggerResult{}, err
@@ -1194,7 +1203,7 @@ func (e *Engine) SwitchReviewer(
 		}
 	}
 	for _, row := range reviewRows {
-		if row.Harness != selected || !row.IsArchived {
+		if row.Harness != selected || !row.IsArchived || row.ControllerError == retiredBoundReviewer {
 			continue
 		}
 		row.IsArchived = false
