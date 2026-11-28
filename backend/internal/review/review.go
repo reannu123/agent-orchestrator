@@ -54,7 +54,7 @@ type Store interface {
 	UpsertReview(ctx stdctx.Context, r domain.Review) error
 	ArchiveReviewsBySession(ctx stdctx.Context, workerID domain.SessionID, now time.Time) error
 	SetReviewInterfaceMode(ctx stdctx.Context, id string, mode domain.ReviewerInterfaceMode, updatedAt time.Time) (bool, error)
-	RestoreReviewLaunchState(ctx stdctx.Context, review domain.Review, branchID string, now time.Time) (bool, error)
+	RestoreReviewLaunchState(ctx stdctx.Context, review domain.Review, conversation domain.ConversationRecord, now time.Time) (bool, error)
 	ConversationForReview(ctx stdctx.Context, reviewID string) (domain.ConversationRecord, error)
 	SettleReviewChatWork(ctx stdctx.Context, reviewID string, now time.Time) error
 	SetSessionReviewerConfig(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness, config domain.AgentConfig, updatedAt time.Time) (bool, error)
@@ -736,7 +736,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	previousHandleID := reviewRow.ReviewerHandleID
 	previousAgentSessionID := reviewRow.AgentSessionID
 	previousLaunchID := reviewRow.ReviewerLaunchID
-	var previousBranchID string
+	var previousConversation domain.ConversationRecord
 	deferInitialMessage := modeChanging && previousHandleID != ""
 	handleID := ""
 	spawned := false
@@ -764,7 +764,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				previousReview.ReviewerActivityState = domain.ActivityExited
 			}
 			if previousReview.IsArchived || modeChanging || bindingCheckpoint || (hasConfigOverride && selectedMode == domain.ReviewerInterfaceChat) {
-				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, previousBranchID, rollbackNow); rollbackErr != nil {
+				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, previousConversation, rollbackNow); rollbackErr != nil {
 					cause = errors.Join(cause, fmt.Errorf("restore previous reviewer surface: %w", rollbackErr))
 				} else if !ok {
 					cause = errors.Join(cause, fmt.Errorf("%w: reviewer %q", ErrNotFound, previousReview.ID))
@@ -817,12 +817,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			}
 			return TriggerResult{}, failRuns(domain.ReviewFailurePreflightFailed, fmt.Errorf("reviewer preflight: %w", err))
 		}
-		if bindingCheckpoint && hasReview && previousReview.InterfaceMode == domain.ReviewerInterfaceChat {
+		if bindingCheckpoint && hasReview && (previousReview.InterfaceMode == domain.ReviewerInterfaceChat || selectedMode == domain.ReviewerInterfaceChat) {
 			conversation, err := e.store.ConversationForReview(ctx, previousReview.ID)
 			if err != nil && !errors.Is(err, domain.ErrNoConversation) {
 				return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
 			}
-			previousBranchID = conversation.ActiveBranchID
+			previousConversation = conversation
 		}
 		// A review owns one Chat controller. Stop it while its durable fence
 		// still belongs to it before a config replacement claims a new epoch.
@@ -853,7 +853,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.ControllerError = ""
 			reviewRow.IsArchived = false
 			reviewRow.ReviewerActivityState = domain.ActivityActive
-			if ok, err := e.store.RestoreReviewLaunchState(ctx, reviewRow, "", now); err != nil {
+			if ok, err := e.store.RestoreReviewLaunchState(ctx, reviewRow, domain.ConversationRecord{}, now); err != nil {
 				return TriggerResult{}, rollbackReplacement(err)
 			} else if !ok {
 				return TriggerResult{}, rollbackReplacement(ErrNotFound)
@@ -1818,7 +1818,7 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 		retired.ReviewerLaunchID = ""
 		retired.ControllerGeneration = ""
 		retired.ReviewerActivityState = domain.ActivityExited
-		if _, err := e.store.RestoreReviewLaunchState(ctx, retired, "", e.clock()); err != nil {
+		if _, err := e.store.RestoreReviewLaunchState(ctx, retired, domain.ConversationRecord{}, e.clock()); err != nil {
 			return SessionReviews{}, err
 		}
 		if row.ID == reviewRow.ID {

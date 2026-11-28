@@ -180,8 +180,16 @@ func (s *boundReviewWriteFailure) TransitionReviewRun(ctx context.Context, id st
 }
 
 func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
-	for _, operation := range []string{"supersede older runs", "persist review", "mark run running"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, operation string
+		previousUnbound bool
+	}{
+		{name: "supersede older runs", operation: "supersede older runs"},
+		{name: "persist review", operation: "persist review"},
+		{name: "mark run running", operation: "mark run running"},
+		{name: "restore unbound reviewer", operation: "persist review", previousUnbound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := newSQLiteReviewStore(t)
 			worker := liveWorker()
@@ -195,6 +203,9 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 				LaunchBinding: domain.ReviewerLaunchBinding{AccountID: "previous-account", Model: "gpt-6.2-sol", Effort: "low"},
 				CreatedAt:     now, UpdatedAt: now,
 			}
+			if tc.previousUnbound {
+				previous.LaunchBinding = domain.ReviewerLaunchBinding{}
+			}
 			if err := store.UpsertReview(ctx, previous); err != nil {
 				t.Fatal(err)
 			}
@@ -206,13 +217,25 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			fault := &boundReviewWriteFailure{Store: store, operation: operation, err: errors.New("post-spawn write failed")}
+			previousSettings := domain.ConversationSettings{
+				Model: "previous-model", ReasoningEffort: "high", ApprovalMode: domain.PermissionModeAuto,
+			}
+			if err := store.SetConversationSettings(ctx, conversation.ID, previousSettings, now); err != nil {
+				t.Fatal(err)
+			}
+
+			fault := &boundReviewWriteFailure{Store: store, operation: tc.operation, err: errors.New("post-spawn write failed")}
 			chat := &boundReviewChat{sqliteReviewChatController: sqliteReviewChatController{store: store}, alive: true}
 			chat.beforeStart = func(cfg ReviewerChatStart) {
 				row, found, err := store.GetReviewByID(ctx, cfg.ReviewID)
 				if err != nil || !found || row.LaunchBinding.AccountID != "replacement-account" ||
 					row.ReviewerLaunchID == previous.ReviewerLaunchID || row.ProviderConversationID != "" {
 					t.Fatalf("replacement launch was not checkpointed: %+v, %v", row, err)
+				}
+				if err := store.SetConversationSettings(ctx, conversation.ID, domain.ConversationSettings{
+					Model: cfg.Model, ReasoningEffort: cfg.Effort, ApprovalMode: domain.PermissionModeAuto,
+				}, now); err != nil {
+					t.Fatal(err)
 				}
 				if err := store.CreateAndActivateReviewConversationBranch(ctx, cfg.ReviewID, domain.ConversationBranch{
 					ID: "replacement-branch", ConversationID: conversation.ID, SessionID: worker.ID, ReviewID: cfg.ReviewID,
@@ -250,6 +273,9 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 			current, err := store.ConversationForReview(ctx, previous.ID)
 			if err != nil || current.ActiveBranchID != conversation.ActiveBranchID {
 				t.Fatalf("did not restore the prior active branch: %q, %v", current.ActiveBranchID, err)
+			}
+			if current.Settings != previousSettings {
+				t.Fatalf("did not restore previous conversation settings: got %+v, want %+v", current.Settings, previousSettings)
 			}
 			runs, err := store.ListReviewRunsBySession(ctx, worker.ID)
 			if err != nil || len(runs) != 1 || runs[0].Status != domain.ReviewRunFailed ||

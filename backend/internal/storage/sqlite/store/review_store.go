@@ -67,8 +67,8 @@ func (s *Store) SetReviewInterfaceMode(ctx context.Context, id string, mode doma
 }
 
 // RestoreReviewLaunchState writes a complete launch checkpoint. On rollback,
-// it can also reactivate the conversation branch captured before replacement.
-func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Review, branchID string, now time.Time) (bool, error) {
+// it can also restore the conversation branch and settings captured before replacement.
+func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Review, previousConversation domain.ConversationRecord, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	params := gen.RestoreReviewLaunchStateParams{
@@ -81,12 +81,12 @@ func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Revi
 		ReviewerBoundModel:  review.LaunchBinding.Model,
 		ReviewerBoundEffort: review.LaunchBinding.Effort,
 	}
-	if branchID == "" {
+	if previousConversation.ID == "" {
 		n, err := s.qw.RestoreReviewLaunchState(ctx, params)
 		return n > 0, err
 	}
 	var restored bool
-	err := s.inTx(ctx, "restore reviewer launch and conversation branch", func(q *gen.Queries) error {
+	err := s.inTx(ctx, "restore reviewer launch and conversation", func(q *gen.Queries) error {
 		n, err := q.RestoreReviewLaunchState(ctx, params)
 		if err != nil || n == 0 {
 			return err
@@ -95,12 +95,21 @@ func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Revi
 		if err != nil {
 			return err
 		}
+		if conversation.ID != previousConversation.ID {
+			return errors.New("reviewer conversation changed before rollback")
+		}
+		branchID := previousConversation.ActiveBranchID
 		if _, err := q.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{ConversationID: conversation.ID, BranchID: branchID}); err != nil {
 			return err
 		}
-		_, err = q.ActivateConversationBranch(ctx, gen.ActivateConversationBranchParams{ID: conversation.ID, ActiveBranchID: branchID, UpdatedAt: now})
-		restored = err == nil
-		return err
+		if _, err := q.ActivateConversationBranch(ctx, gen.ActivateConversationBranchParams{ID: conversation.ID, ActiveBranchID: branchID, UpdatedAt: now}); err != nil {
+			return err
+		}
+		if err := setConversationSettings(ctx, q, conversation.ID, previousConversation.Settings, now); err != nil {
+			return err
+		}
+		restored = true
+		return nil
 	})
 	return restored && err == nil, err
 }

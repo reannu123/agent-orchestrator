@@ -113,7 +113,7 @@ func (f *fakeStore) SettleReviewChatWork(_ context.Context, reviewID string, _ t
 func (*fakeStore) ConversationForReview(context.Context, string) (domain.ConversationRecord, error) {
 	return domain.ConversationRecord{}, domain.ErrNoConversation
 }
-func (f *fakeStore) RestoreReviewLaunchState(_ context.Context, review domain.Review, _ string, _ time.Time) (bool, error) {
+func (f *fakeStore) RestoreReviewLaunchState(_ context.Context, review domain.Review, _ domain.ConversationRecord, _ time.Time) (bool, error) {
 	if f.reviews == nil && (f.review == nil || f.review.ID != review.ID) {
 		return false, nil
 	}
