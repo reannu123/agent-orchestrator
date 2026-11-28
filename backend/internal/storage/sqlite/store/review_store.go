@@ -200,9 +200,9 @@ func (s *Store) RecordReviewChatControllerError(ctx context.Context, id, message
 	return n > 0, err
 }
 
-// ListRecoverableChatReviews returns durable reviewer chats eligible for recovery.
+// ListRecoverableChatReviews returns resumable chats and failed replacements awaiting shutdown.
 func (s *Store) ListRecoverableChatReviews(ctx context.Context) ([]domain.Review, error) {
-	rows, err := s.qr.ListRecoverableChatReviews(ctx)
+	rows, err := s.qr.ListRecoverableChatReviews(ctx, domain.ReviewReplacementShutdownPending)
 	if err != nil {
 		return nil, fmt.Errorf("list recoverable reviewer chats: %w", err)
 	}

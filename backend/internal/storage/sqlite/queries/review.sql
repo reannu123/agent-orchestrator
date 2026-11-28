@@ -67,7 +67,11 @@ UPDATE review SET controller_generation = '', updated_at = ? WHERE id = ? AND in
 
 -- name: ListRecoverableChatReviews :many
 SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
-FROM review WHERE interface_mode = 'chat' AND is_archived = FALSE AND provider_conversation_id != '' ORDER BY updated_at, id;
+FROM review
+WHERE is_archived = FALSE
+  AND ((interface_mode = 'chat' AND provider_conversation_id != '')
+       OR controller_error = sqlc.arg(shutdown_pending_error))
+ORDER BY updated_at, id;
 
 -- name: ClearReviewerHandle :exec
 UPDATE review SET reviewer_handle_id = '', updated_at = CURRENT_TIMESTAMP WHERE session_id = ?;

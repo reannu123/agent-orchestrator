@@ -895,7 +895,11 @@ func (q *Queries) ListPendingReviewRunNoticesBySession(ctx context.Context, arg 
 
 const listRecoverableChatReviews = `-- name: ListRecoverableChatReviews :many
 SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
-FROM review WHERE interface_mode = 'chat' AND is_archived = FALSE AND provider_conversation_id != '' ORDER BY updated_at, id
+FROM review
+WHERE is_archived = FALSE
+  AND ((interface_mode = 'chat' AND provider_conversation_id != '')
+       OR controller_error = ?1)
+ORDER BY updated_at, id
 `
 
 type ListRecoverableChatReviewsRow struct {
@@ -920,8 +924,8 @@ type ListRecoverableChatReviewsRow struct {
 	ReviewerBoundEffort    string
 }
 
-func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecoverableChatReviewsRow, error) {
-	rows, err := q.db.QueryContext(ctx, listRecoverableChatReviews)
+func (q *Queries) ListRecoverableChatReviews(ctx context.Context, shutdownPendingError string) ([]ListRecoverableChatReviewsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listRecoverableChatReviews, shutdownPendingError)
 	if err != nil {
 		return nil, err
 	}

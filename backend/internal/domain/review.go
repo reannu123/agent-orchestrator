@@ -13,6 +13,10 @@ import (
 // instead of surfacing a raw storage error after a reviewer may have launched.
 var ErrDuplicateReviewRun = errors.New("domain: review run already exists for session and target sha")
 
+// ReviewReplacementShutdownPending is the persisted controller error that
+// fences a failed replacement until its shutdown can be confirmed.
+const ReviewReplacementShutdownPending = "failed replacement reviewer shutdown is pending"
+
 // Review is the per-worker, per-reviewer-harness code-review record. A repeat
 // trigger for the same harness reuses this row; the per-pass facts live on
 // ReviewRun.

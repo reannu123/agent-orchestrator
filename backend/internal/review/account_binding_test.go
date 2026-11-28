@@ -305,7 +305,7 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 				pending, found, err := store.GetReviewByID(ctx, previous.ID)
 				if err != nil || !found || pending.ReviewerLaunchID == previous.ReviewerLaunchID ||
 					pending.ProviderConversationID != "provider-conversation" || pending.LaunchBinding.Effort != "low" ||
-					pending.ControllerError != failedReplacementShutdown {
+					pending.ControllerError != domain.ReviewReplacementShutdownPending {
 					t.Fatalf("restored the previous tuple before shutdown: %+v, %v", pending, err)
 				}
 
@@ -427,6 +427,72 @@ func TestBoundReviewerFirstLaunchFailureRetiresCheckpointAndAllowsRetry(t *testi
 			result, err := engine.TriggerWithOptions(ctx, worker.ID, opts)
 			if err != nil || !result.Created || !chat.alive || attempts != tc.attempts+1 || result.Run.ReviewID != retired.ID {
 				t.Fatalf("explicit retry did not reopen the reviewer: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestRecoverChatReviewersRetriesPendingShutdownWithoutProviderThread(t *testing.T) {
+	for _, mode := range []domain.ReviewerInterfaceMode{domain.ReviewerInterfaceTUI, domain.ReviewerInterfaceChat} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			store, err := sqlite.Open(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			worker := liveWorker()
+			seedReviewWorker(t, store, worker)
+			now := time.Now()
+			handle := "replacement-terminal"
+			if mode == domain.ReviewerInterfaceChat {
+				handle = reviewerChatHandlePrefix + "failed-replacement"
+			}
+			review := domain.Review{
+				ID: "failed-replacement", SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerCodex,
+				InterfaceMode: mode, ControllerError: domain.ReviewReplacementShutdownPending, ReviewerHandleID: handle,
+				ReviewerLaunchID: "replacement-launch", ReviewerActivityState: domain.ActivityActive,
+				CreatedAt: now, UpdatedAt: now,
+			}
+			if err := store.UpsertReview(ctx, review); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := sqlite.Open(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store = reopened
+
+			stopErr := errors.New("replacement still running")
+			launcher := &fakeLauncher{destroyErr: stopErr}
+			engine := newEngineForTest(store, store, fakePRs{}, fakeProjects{}, launcher)
+			if err := engine.RecoverChatReviewers(ctx); !errors.Is(err, stopErr) ||
+				launcher.destroyCalls != 1 || launcher.destroyedHandle != handle || launcher.restored || launcher.spawned {
+				t.Fatalf("boot recovery did not retry the failed shutdown: calls=%d handle=%q err=%v",
+					launcher.destroyCalls, launcher.destroyedHandle, err)
+			}
+			current, found, err := store.GetReviewByID(ctx, review.ID)
+			if err != nil || !found || current.IsArchived || current.ControllerError != domain.ReviewReplacementShutdownPending ||
+				current.ReviewerHandleID != handle || current.ReviewerLaunchID != review.ReviewerLaunchID {
+				t.Fatalf("pending shutdown checkpoint changed: %+v, %v", current, err)
+			}
+
+			launcher.destroyErr = nil
+			if err := engine.RecoverChatReviewers(ctx); err != nil || launcher.destroyCalls != 2 ||
+				launcher.restored || launcher.spawned {
+				t.Fatalf("boot recovery did not complete shutdown: calls=%d err=%v", launcher.destroyCalls, err)
+			}
+			retired, found, err := store.GetReviewByID(ctx, review.ID)
+			if err != nil || !found || !retired.IsArchived || retired.ControllerError != "" ||
+				retired.ReviewerHandleID != "" || retired.ReviewerLaunchID != "" {
+				t.Fatalf("confirmed shutdown did not retire the reviewer: %+v, %v", retired, err)
+			}
+			if err := engine.RecoverChatReviewers(ctx); err != nil || launcher.destroyCalls != 2 {
+				t.Fatalf("retired reviewer was recovered again: calls=%d err=%v", launcher.destroyCalls, err)
 			}
 		})
 	}

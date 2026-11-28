@@ -328,11 +328,7 @@ func (opts TriggerOptions) ValidateBoundReviewer() error {
 	return nil
 }
 
-// failedReplacementShutdown is persisted as the controller error until
-// shutdown of the failed launch can be confirmed.
-const failedReplacementShutdown = "failed replacement reviewer shutdown is pending"
-
-var errFailedReplacementShutdown = errors.New(failedReplacementShutdown)
+var errFailedReplacementShutdown = errors.New(domain.ReviewReplacementShutdownPending)
 
 type reviewerAccountResolver interface {
 	ResolveReviewerAccount(stdctx.Context, string) (ports.ReviewerAccountLaunch, error)
@@ -522,7 +518,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if err != nil {
 		return TriggerResult{}, err
 	}
-	if reviewRow.ControllerError == failedReplacementShutdown {
+	if reviewRow.ControllerError == domain.ReviewReplacementShutdownPending {
 		if err := e.finishFailedReplacementShutdown(ctx, &reviewRow); err != nil {
 			return TriggerResult{}, err
 		}
@@ -1333,7 +1329,8 @@ func (e *Engine) RestoreReviewer(ctx stdctx.Context, workerID domain.SessionID) 
 	return e.restoreReviewerLocked(ctx, workerID, worker, harness, config)
 }
 
-// RecoverChatReviewers restores each durable chat reviewer by its persisted
+// RecoverChatReviewers retries pending replacement shutdowns and restores
+// each durable Chat reviewer by its persisted
 // review row. It must not re-resolve the worker's current reviewer preference:
 // that preference may have changed since this particular reviewer started.
 func (e *Engine) RecoverChatReviewers(ctx stdctx.Context) error {
@@ -1366,6 +1363,9 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 		return RestoreReviewerResult{}, nil
 	}
 	review = current
+	if review.ControllerError == domain.ReviewReplacementShutdownPending {
+		return RestoreReviewerResult{}, e.finishFailedReplacementShutdown(ctx, &review)
+	}
 	worker, ok, err := e.sessions.GetSession(ctx, review.SessionID)
 	if err != nil {
 		return RestoreReviewerResult{}, err
@@ -1384,7 +1384,7 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 }
 
 func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker domain.SessionRecord, review domain.Review, previousRuns []domain.ReviewRun) (RestoreReviewerResult, error) {
-	if review.ControllerError == failedReplacementShutdown {
+	if review.ControllerError == domain.ReviewReplacementShutdownPending {
 		return RestoreReviewerResult{}, e.finishFailedReplacementShutdown(ctx, &review)
 	}
 	var reviewerAccount ports.ReviewerAccountLaunch
@@ -1492,7 +1492,7 @@ func (e *Engine) restoreReviewerLocked(
 	if hasReview && reviewRow.IsArchived {
 		return RestoreReviewerResult{}, nil
 	}
-	if hasReview && (reviewRow.LaunchBinding.AccountID != "" || reviewRow.ControllerError == failedReplacementShutdown) {
+	if hasReview && (reviewRow.LaunchBinding.AccountID != "" || reviewRow.ControllerError == domain.ReviewReplacementShutdownPending) {
 		return e.restorePersistedChatReviewerLocked(ctx, worker, reviewRow, reviewRunsForReview(runs, reviewRow.ID))
 	}
 	previousRuns := reviewRunsForHarness(runs, harness)
@@ -2353,7 +2353,7 @@ func (e *Engine) recordFailedReplacementShutdown(ctx stdctx.Context, workerID do
 		return ErrNotFound
 	}
 	review.ReviewerHandleID = handleID
-	review.ControllerError = failedReplacementShutdown
+	review.ControllerError = domain.ReviewReplacementShutdownPending
 	if ok, err := e.store.RestoreReviewLaunchState(ctx, review, domain.ConversationRecord{}, now); err != nil {
 		return err
 	} else if !ok {
