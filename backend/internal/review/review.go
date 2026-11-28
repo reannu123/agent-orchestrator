@@ -599,16 +599,23 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 
 	now := e.clock()
-	reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, domain.ActivityActive, now)
-	if err != nil {
-		return TriggerResult{}, err
-	}
 	if !hasReview && bindingCheckpoint {
-		// Keep the row for run history, but retire the first launch if its
-		// checkpoint never becomes a usable reviewer.
+		// Keep the row retired for run history until the bound launch is
+		// checkpointed. An early failure must leave nothing for Restore.
+		reviewRow = domain.Review{
+			ID: e.newID(), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: harness,
+			InterfaceMode: domain.ReviewerInterfaceTUI, ReviewerActivityState: domain.ActivityExited,
+			IsArchived: true, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+			return TriggerResult{}, err
+		}
 		previousReview = reviewRow
-		previousReview.IsArchived = true
-		previousReview.ReviewerActivityState = domain.ActivityExited
+	} else {
+		reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, domain.ActivityActive, now)
+		if err != nil {
+			return TriggerResult{}, err
+		}
 	}
 
 	var created []domain.ReviewRun
