@@ -45,6 +45,9 @@ func (s *Store) UpsertReview(ctx context.Context, r domain.Review) error {
 		IsArchived:             r.IsArchived,
 		CreatedAt:              r.CreatedAt,
 		UpdatedAt:              r.UpdatedAt,
+		ReviewerAccountID:      r.LaunchBinding.AccountID,
+		ReviewerBoundModel:     r.LaunchBinding.Model,
+		ReviewerBoundEffort:    r.LaunchBinding.Effort,
 	})
 }
 
@@ -63,8 +66,8 @@ func (s *Store) SetReviewInterfaceMode(ctx context.Context, id string, mode doma
 	return n > 0, err
 }
 
-// RestoreReviewLaunchState puts the previous reviewer back after a replacement
-// launch fails, including the identifiers cleared while changing surfaces.
+// RestoreReviewLaunchState writes a complete launch checkpoint. It also puts
+// that state back after a failed replacement, including cleared identifiers.
 func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Review, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -74,6 +77,9 @@ func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Revi
 		ReviewerLaunchID: review.ReviewerLaunchID, ProviderConversationID: review.ProviderConversationID,
 		ControllerGeneration: review.ControllerGeneration, ControllerError: review.ControllerError, IsArchived: review.IsArchived,
 		UpdatedAt: now, ID: review.ID,
+		ReviewerAccountID:   review.LaunchBinding.AccountID,
+		ReviewerBoundModel:  review.LaunchBinding.Model,
+		ReviewerBoundEffort: review.LaunchBinding.Effort,
 	})
 	return n > 0, err
 }
@@ -632,6 +638,7 @@ func reviewFromGetReviewBySessionRow(r gen.GetReviewBySessionRow) domain.Review 
 		ControllerGeneration:   r.ControllerGeneration,
 		ControllerError:        r.ControllerError,
 		IsArchived:             r.IsArchived,
+		LaunchBinding:          domain.ReviewerLaunchBinding{AccountID: r.ReviewerAccountID, Model: r.ReviewerBoundModel, Effort: r.ReviewerBoundEffort},
 		CreatedAt:              r.CreatedAt,
 		UpdatedAt:              r.UpdatedAt,
 	}
@@ -653,6 +660,7 @@ func reviewFromGetReviewBySessionAndHarnessRow(r gen.GetReviewBySessionAndHarnes
 		ControllerGeneration:   r.ControllerGeneration,
 		ControllerError:        r.ControllerError,
 		IsArchived:             r.IsArchived,
+		LaunchBinding:          domain.ReviewerLaunchBinding{AccountID: r.ReviewerAccountID, Model: r.ReviewerBoundModel, Effort: r.ReviewerBoundEffort},
 		CreatedAt:              r.CreatedAt,
 		UpdatedAt:              r.UpdatedAt,
 	}
@@ -674,6 +682,7 @@ func reviewFromListReviewsBySessionRow(r gen.ListReviewsBySessionRow) domain.Rev
 		ControllerGeneration:   r.ControllerGeneration,
 		ControllerError:        r.ControllerError,
 		IsArchived:             r.IsArchived,
+		LaunchBinding:          domain.ReviewerLaunchBinding{AccountID: r.ReviewerAccountID, Model: r.ReviewerBoundModel, Effort: r.ReviewerBoundEffort},
 		CreatedAt:              r.CreatedAt,
 		UpdatedAt:              r.UpdatedAt,
 	}
@@ -695,13 +704,14 @@ func reviewFromReview(r gen.GetReviewByIDRow) domain.Review {
 		ControllerGeneration:   r.ControllerGeneration,
 		ControllerError:        r.ControllerError,
 		IsArchived:             r.IsArchived,
+		LaunchBinding:          domain.ReviewerLaunchBinding{AccountID: r.ReviewerAccountID, Model: r.ReviewerBoundModel, Effort: r.ReviewerBoundEffort},
 		CreatedAt:              r.CreatedAt,
 		UpdatedAt:              r.UpdatedAt,
 	}
 }
 
 func reviewFromListRecoverableChatReviewsRow(r gen.ListRecoverableChatReviewsRow) domain.Review {
-	return domain.Review{ID: r.ID, SessionID: r.SessionID, ProjectID: r.ProjectID, Harness: r.Harness, PRURL: r.PRURL, ReviewerHandleID: r.ReviewerHandleID, AgentSessionID: r.AgentSessionID, ReviewerActivityState: domain.ActivityState(r.ReviewerActivityState), ReviewerLaunchID: r.ReviewerLaunchID, InterfaceMode: domain.ReviewerInterfaceMode(r.InterfaceMode), ProviderConversationID: r.ProviderConversationID, ControllerGeneration: r.ControllerGeneration, ControllerError: r.ControllerError, IsArchived: r.IsArchived, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	return domain.Review{ID: r.ID, SessionID: r.SessionID, ProjectID: r.ProjectID, Harness: r.Harness, PRURL: r.PRURL, ReviewerHandleID: r.ReviewerHandleID, AgentSessionID: r.AgentSessionID, ReviewerActivityState: domain.ActivityState(r.ReviewerActivityState), ReviewerLaunchID: r.ReviewerLaunchID, InterfaceMode: domain.ReviewerInterfaceMode(r.InterfaceMode), ProviderConversationID: r.ProviderConversationID, ControllerGeneration: r.ControllerGeneration, ControllerError: r.ControllerError, IsArchived: r.IsArchived, LaunchBinding: domain.ReviewerLaunchBinding{AccountID: r.ReviewerAccountID, Model: r.ReviewerBoundModel, Effort: r.ReviewerBoundEffort}, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 }
 
 func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {

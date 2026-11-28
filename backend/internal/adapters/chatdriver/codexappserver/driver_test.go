@@ -1864,3 +1864,80 @@ func TestCodexResumedThreadKeepsTheUsersConfiguredServiceTier(t *testing.T) {
 		t.Fatalf("serviceTier = %s, want it left to the user's config", tier)
 	}
 }
+
+func TestBoundReviewerRequiresExactProviderSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+		wantErr  bool
+	}{
+		{"exact", `{"thread":{"id":"thread-1"},"model":"gpt-6.2-sol","reasoningEffort":"low"}`, false},
+		{"changed effort", `{"thread":{"id":"thread-1"},"model":"gpt-6.2-sol","reasoningEffort":"medium"}`, true},
+		{"changed model", `{"thread":{"id":"thread-1"},"model":"gpt-other","reasoningEffort":"low"}`, true},
+		{"missing effort", `{"thread":{"id":"thread-1"},"model":"gpt-6.2-sol"}`, true},
+	} {
+		for _, method := range []string{"thread/start", "thread/resume"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				d, srv := newTestDriver(t)
+				srv.mu.Lock()
+				srv.responses[method] = tc.response
+				srv.mu.Unlock()
+				var conv ports.ChatConversation
+				var err error
+				if method == "thread/start" {
+					conv, err = d.Start(context.Background(), ports.ChatStartConfig{
+						PinnedReviewerSettings: true, WorkspacePath: "/tmp/ws", Model: "gpt-6.2-sol", Effort: "low", ReadOnly: true,
+					})
+				} else {
+					conv, err = d.Resume(context.Background(), ports.ChatResumeConfig{
+						PinnedReviewerSettings: true, ProviderConversationID: "thread-1", WorkspacePath: "/tmp/ws",
+						Model: "gpt-6.2-sol", Effort: "low", ReadOnly: true,
+					})
+				}
+				if tc.wantErr {
+					if !errors.Is(err, ports.ErrChatPinnedSettings) || conv != nil {
+						t.Fatalf("provider mismatch: conversation=%v error=%v", conv != nil, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conv.Close() }()
+				request := srv.awaitFrame(func(f frame) bool { return f.Method == method })
+				var params struct {
+					Model   string            `json:"model"`
+					Sandbox string            `json:"sandbox"`
+					Config  map[string]string `json:"config"`
+				}
+				if err := json.Unmarshal(request.Params, &params); err != nil {
+					t.Fatal(err)
+				}
+				if params.Model != "gpt-6.2-sol" || params.Config["model_reasoning_effort"] != "low" || params.Sandbox != "read-only" {
+					t.Fatalf("unexpected review request: %+v", params)
+				}
+			})
+		}
+	}
+}
+
+func TestBoundReviewerResumeDoesNotReplaceMissingThread(t *testing.T) {
+	d, srv := newTestDriver(t)
+	srv.mu.Lock()
+	srv.failures["thread/resume"] = `{"code":-32602,"message":"thread not found"}`
+	srv.mu.Unlock()
+	_, err := d.Resume(context.Background(), ports.ChatResumeConfig{
+		PinnedReviewerSettings: true, FreshIfMissing: true, ProviderConversationID: "thread-1",
+		WorkspacePath: "/tmp/ws", Model: "gpt-6.2-sol", Effort: "low",
+	})
+	if !errors.Is(err, ports.ErrChatResumeFailed) || !codexThreadMissing(err) {
+		t.Fatalf("resume missing thread: %v", err)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	for _, f := range srv.seen {
+		if f.Method == "thread/start" {
+			t.Fatal("bound reviewer fell back to a different thread")
+		}
+	}
+}

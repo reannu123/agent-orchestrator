@@ -94,7 +94,22 @@ func (c *Codex) Logout(ctx context.Context, home string) error {
 
 // Identity asks Codex's app-server which account home uses.
 func (c *Codex) Identity(ctx context.Context, home string) (domain.AgentAccountIdentityCheck, error) {
-	client, err := c.open(ctx, home)
+	return c.identity(ctx, home, false)
+}
+
+// ReviewerIdentity checks the exact managed file-backed login a bound reviewer uses.
+func (c *Codex) ReviewerIdentity(ctx context.Context, home string) (domain.AgentAccountIdentityCheck, error) {
+	return c.identity(ctx, home, true)
+}
+
+func (c *Codex) identity(ctx context.Context, home string, managed bool) (domain.AgentAccountIdentityCheck, error) {
+	var client ports.CodexAccountClient
+	var err error
+	if managed {
+		client, err = c.Accounts.Open(ctx, ports.CodexAccountContext{Home: home, Managed: true})
+	} else {
+		client, err = c.open(ctx, home)
+	}
 	if err != nil {
 		return domain.AgentAccountIdentityCheck{}, err
 	}
@@ -110,7 +125,7 @@ func (c *Codex) Identity(ctx context.Context, home string) (domain.AgentAccountI
 	if account.Email != nil {
 		out.Email = *account.Email
 	}
-	if out.SignedIn {
+	if out.SignedIn && !managed {
 		if capacity, err := client.ReadCapacity(ctx); err == nil && capacity.Plan != nil {
 			out.Plan = *capacity.Plan
 		}

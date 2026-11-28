@@ -121,7 +121,7 @@ func (q *Queries) FailUnsubmittedReviewBatchForChatTurn(ctx context.Context, arg
 }
 
 const getReviewByID = `-- name: GetReviewByID :one
-SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
+SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
 FROM review WHERE id = ?
 `
 
@@ -142,6 +142,9 @@ type GetReviewByIDRow struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) GetReviewByID(ctx context.Context, id string) (GetReviewByIDRow, error) {
@@ -164,12 +167,15 @@ func (q *Queries) GetReviewByID(ctx context.Context, id string) (GetReviewByIDRo
 		&i.IsArchived,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReviewerAccountID,
+		&i.ReviewerBoundModel,
+		&i.ReviewerBoundEffort,
 	)
 	return i, err
 }
 
 const getReviewBySession = `-- name: GetReviewBySession :one
-SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
+SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
 FROM review WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1
 `
 
@@ -190,6 +196,9 @@ type GetReviewBySessionRow struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) GetReviewBySession(ctx context.Context, sessionID domain.SessionID) (GetReviewBySessionRow, error) {
@@ -212,12 +221,15 @@ func (q *Queries) GetReviewBySession(ctx context.Context, sessionID domain.Sessi
 		&i.IsArchived,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReviewerAccountID,
+		&i.ReviewerBoundModel,
+		&i.ReviewerBoundEffort,
 	)
 	return i, err
 }
 
 const getReviewBySessionAndHarness = `-- name: GetReviewBySessionAndHarness :one
-SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
+SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
 FROM review WHERE session_id = ? AND harness = ?
 `
 
@@ -243,6 +255,9 @@ type GetReviewBySessionAndHarnessRow struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetReviewBySessionAndHarnessParams) (GetReviewBySessionAndHarnessRow, error) {
@@ -265,6 +280,9 @@ func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetRevie
 		&i.IsArchived,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReviewerAccountID,
+		&i.ReviewerBoundModel,
+		&i.ReviewerBoundEffort,
 	)
 	return i, err
 }
@@ -876,7 +894,7 @@ func (q *Queries) ListPendingReviewRunNoticesBySession(ctx context.Context, arg 
 }
 
 const listRecoverableChatReviews = `-- name: ListRecoverableChatReviews :many
-SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
+SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
 FROM review WHERE interface_mode = 'chat' AND is_archived = FALSE AND provider_conversation_id != '' ORDER BY updated_at, id
 `
 
@@ -897,6 +915,9 @@ type ListRecoverableChatReviewsRow struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecoverableChatReviewsRow, error) {
@@ -925,6 +946,9 @@ func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecover
 			&i.IsArchived,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReviewerAccountID,
+			&i.ReviewerBoundModel,
+			&i.ReviewerBoundEffort,
 		); err != nil {
 			return nil, err
 		}
@@ -1061,7 +1085,7 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 }
 
 const listReviewsBySession = `-- name: ListReviewsBySession :many
-SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
+SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort
 FROM review WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC, id DESC
 `
 
@@ -1082,6 +1106,9 @@ type ListReviewsBySessionRow struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) ListReviewsBySession(ctx context.Context, sessionID domain.SessionID) ([]ListReviewsBySessionRow, error) {
@@ -1110,6 +1137,9 @@ func (q *Queries) ListReviewsBySession(ctx context.Context, sessionID domain.Ses
 			&i.IsArchived,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReviewerAccountID,
+			&i.ReviewerBoundModel,
+			&i.ReviewerBoundEffort,
 		); err != nil {
 			return nil, err
 		}
@@ -1236,7 +1266,8 @@ func (q *Queries) RecordReviewRunNoticeFailure(ctx context.Context, arg RecordRe
 const restoreReviewLaunchState = `-- name: RestoreReviewLaunchState :execrows
 UPDATE review SET pr_url = ?, interface_mode = ?, reviewer_handle_id = ?, agent_session_id = ?,
     reviewer_activity_state = ?, reviewer_launch_id = ?, provider_conversation_id = ?,
-    controller_generation = ?, controller_error = ?, is_archived = ?, updated_at = ? WHERE id = ?
+    controller_generation = ?, controller_error = ?, is_archived = ?, updated_at = ?,
+    reviewer_account_id = ?, reviewer_bound_model = ?, reviewer_bound_effort = ? WHERE id = ?
 `
 
 type RestoreReviewLaunchStateParams struct {
@@ -1251,6 +1282,9 @@ type RestoreReviewLaunchStateParams struct {
 	ControllerError        string
 	IsArchived             bool
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 	ID                     string
 }
 
@@ -1267,6 +1301,9 @@ func (q *Queries) RestoreReviewLaunchState(ctx context.Context, arg RestoreRevie
 		arg.ControllerError,
 		arg.IsArchived,
 		arg.UpdatedAt,
+		arg.ReviewerAccountID,
+		arg.ReviewerBoundModel,
+		arg.ReviewerBoundEffort,
 		arg.ID,
 	)
 	if err != nil {
@@ -1634,8 +1671,8 @@ func (q *Queries) UpdateReviewAgentSessionID(ctx context.Context, arg UpdateRevi
 }
 
 const upsertReview = `-- name: UpsertReview :exec
-INSERT INTO review (id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO review (id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at, reviewer_account_id, reviewer_bound_model, reviewer_bound_effort)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (session_id, harness) DO UPDATE SET
     project_id = excluded.project_id,
     pr_url = excluded.pr_url,
@@ -1648,6 +1685,9 @@ ON CONFLICT (session_id, harness) DO UPDATE SET
 	controller_generation = CASE WHEN excluded.controller_generation != '' THEN excluded.controller_generation ELSE review.controller_generation END,
 	controller_error = excluded.controller_error,
     is_archived = excluded.is_archived,
+    reviewer_account_id = excluded.reviewer_account_id,
+    reviewer_bound_model = excluded.reviewer_bound_model,
+    reviewer_bound_effort = excluded.reviewer_bound_effort,
     updated_at = excluded.updated_at
 `
 
@@ -1668,6 +1708,9 @@ type UpsertReviewParams struct {
 	IsArchived             bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 func (q *Queries) UpsertReview(ctx context.Context, arg UpsertReviewParams) error {
@@ -1688,6 +1731,9 @@ func (q *Queries) UpsertReview(ctx context.Context, arg UpsertReviewParams) erro
 		arg.IsArchived,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.ReviewerAccountID,
+		arg.ReviewerBoundModel,
+		arg.ReviewerBoundEffort,
 	)
 	return err
 }

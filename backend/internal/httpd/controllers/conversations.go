@@ -240,6 +240,10 @@ func (c *ConversationsController) reviewSetSettings(w http.ResponseWriter, r *ht
 		return
 	}
 	settings, err := svc.SetTurnSettingsForOwner(r.Context(), domain.ReviewConversationOwner(chi.URLParam(r, "reviewId")), domain.ConversationSettings{Model: req.Model, ReasoningEffort: req.ReasoningEffort, ApprovalMode: approval})
+	if errors.Is(err, chatsvc.ErrReviewerSettingsFixed) {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "CHAT_REVIEW_SETTINGS_FIXED", err.Error(), nil)
+		return
+	}
 	if errors.Is(err, chatsvc.ErrReviewerPermissionsFixed) {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "CHAT_REVIEW_PERMISSIONS_FIXED", err.Error(), nil)
 		return

@@ -714,6 +714,9 @@ type Review struct {
 	ControllerGeneration   string
 	ControllerError        string
 	IsArchived             bool
+	ReviewerAccountID      string
+	ReviewerBoundModel     string
+	ReviewerBoundEffort    string
 }
 
 type ReviewRun struct {

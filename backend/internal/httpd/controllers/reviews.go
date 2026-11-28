@@ -191,12 +191,24 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Body is optional: omitting it runs under the project's configured reviewer.
-	var in TriggerReviewRequest
+	var in struct {
+		TriggerReviewRequest
+		ReviewerAccount json.RawMessage `json:"reviewerAccountId"`
+	}
 	if err := decodeJSON(r, &in); err != nil && !isEmptyBody(err) {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
 		return
 	}
+	if in.ReviewerAccount != nil {
+		// An explicit empty or null binding must not become a default review.
+		if err := json.Unmarshal(in.ReviewerAccount, &in.ReviewerAccountID); err != nil || strings.TrimSpace(in.ReviewerAccountID) == "" {
+			writeReviewError(w, r, reviewsvc.ErrReviewerAccountUnsupported)
+			return
+		}
+	}
 	res, err := c.Svc.TriggerRequested(r.Context(), sessionID(r), reviewsvc.TriggerRequest{
+		ReviewerAccountID:  in.ReviewerAccountID,
+		ExpectedHeadSHA:    in.ExpectedHeadSHA,
 		Harness:            in.Harness,
 		Config:             in.AgentConfig,
 		RequesterSessionID: in.RequesterSessionID,
@@ -432,6 +444,14 @@ func (c *ReviewsController) submit(w http.ResponseWriter, r *http.Request) {
 
 func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, reviewsvc.ErrReviewerAccountUnsupported):
+		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "REVIEW_ACCOUNT_UNSUPPORTED", reviewsvc.ErrReviewerAccountUnsupported.Error(), nil)
+	case errors.Is(err, reviewsvc.ErrReviewerAccountUnavailable):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_ACCOUNT_UNAVAILABLE", reviewsvc.ErrReviewerAccountUnavailable.Error(), nil)
+	case errors.Is(err, ports.ErrChatPinnedSettings):
+		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "REVIEW_SETTINGS_UNAVAILABLE", ports.ErrChatPinnedSettings.Error(), nil)
+	case errors.Is(err, reviewsvc.ErrReviewHeadMismatch):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_HEAD_MISMATCH", reviewsvc.ErrReviewHeadMismatch.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrInvalid):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "REVIEW_INVALID", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrNotFound):

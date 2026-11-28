@@ -28,13 +28,16 @@ var errRunSuperseded = errors.New("review: run is no longer running")
 // ErrInvalid and ErrNotFound re-export the engine sentinels so the HTTP
 // controller maps service failures to 422/404 without importing the core.
 var (
-	ErrInvalid              = reviewcore.ErrInvalid
-	ErrNotFound             = reviewcore.ErrNotFound
-	ErrConflict             = reviewcore.ErrConflict
-	ErrReviewAlreadyRunning = reviewcore.ErrReviewAlreadyRunning
-	ErrHeadAlreadyReviewed  = reviewcore.ErrHeadAlreadyReviewed
-	ErrPROwnedElsewhere     = reviewcore.ErrPROwnedElsewhere
-	ErrAgentBinaryNotFound  = ports.ErrAgentBinaryNotFound
+	ErrReviewerAccountUnsupported = reviewcore.ErrReviewerAccountUnsupported
+	ErrReviewerAccountUnavailable = reviewcore.ErrReviewerAccountUnavailable
+	ErrReviewHeadMismatch         = reviewcore.ErrReviewHeadMismatch
+	ErrInvalid                    = reviewcore.ErrInvalid
+	ErrNotFound                   = reviewcore.ErrNotFound
+	ErrConflict                   = reviewcore.ErrConflict
+	ErrReviewAlreadyRunning       = reviewcore.ErrReviewAlreadyRunning
+	ErrHeadAlreadyReviewed        = reviewcore.ErrHeadAlreadyReviewed
+	ErrPROwnedElsewhere           = reviewcore.ErrPROwnedElsewhere
+	ErrAgentBinaryNotFound        = ports.ErrAgentBinaryNotFound
 )
 
 // reviewErrorKind reduces a trigger failure to a safe category. Raw error text
@@ -484,8 +487,10 @@ func (s *Service) ResolveReviewComment(ctx context.Context, workerID domain.Sess
 // TriggerRequest is a client-requested review pass with its same-commit and
 // feedback policy.
 type TriggerRequest struct {
-	Harness domain.ReviewerHarness
-	Config  domain.AgentConfig
+	ReviewerAccountID string
+	ExpectedHeadSHA   string
+	Harness           domain.ReviewerHarness
+	Config            domain.AgentConfig
 	// Source is manual (a person) or agent (an AO session through the CLI).
 	// Automatic passes come only from the daemon through TriggerAuto.
 	RequesterSessionID domain.SessionID
@@ -523,11 +528,13 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 	if req.Rerun && req.RejectReviewedHead {
 		return TriggerOutcome{}, fmt.Errorf("%w: rerun cannot be combined with rejecting an already-reviewed head", ErrInvalid)
 	}
-	branchLookupFoundNone, err := s.refreshPRs(ctx, workerID, strings.TrimSpace(req.PRURL))
+	branchLookupFoundNone, err := s.refreshPRs(ctx, workerID, strings.TrimSpace(req.PRURL), strings.TrimSpace(req.ExpectedHeadSHA) != "")
 	if err != nil {
 		return TriggerOutcome{}, err
 	}
 	result, err := s.triggerWithOptions(ctx, workerID, reviewcore.TriggerOptions{
+		ReviewerAccountID:       req.ReviewerAccountID,
+		ExpectedHeadSHA:         req.ExpectedHeadSHA,
 		Harness:                 req.Harness,
 		Config:                  req.Config,
 		Source:                  source,
@@ -574,7 +581,7 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 // trigger proceeds with the facts AO has, and its same-commit checks still
 // report a push AO has not observed. It reports whether a lookup of the
 // worker's branch ran and found no open PR.
-func (s *Service) refreshPRs(ctx context.Context, workerID domain.SessionID, prURL string) (bool, error) {
+func (s *Service) refreshPRs(ctx context.Context, workerID domain.SessionID, prURL string, requireFreshHead bool) (bool, error) {
 	if s.prRefresher == nil {
 		return false, nil
 	}
@@ -595,7 +602,9 @@ func (s *Service) refreshPRs(ctx context.Context, workerID domain.SessionID, prU
 				break
 			}
 		}
-		if err := s.prRefresher.RefreshPR(ctx, workerID, prURL); err != nil && !known {
+		if err := s.prRefresher.RefreshPR(ctx, workerID, prURL); err != nil && requireFreshHead {
+			return false, fmt.Errorf("%w: the provider could not confirm the pull request head", ErrInvalid)
+		} else if err != nil && !known {
 			return false, err
 		} else if err != nil {
 			slog.Default().WarnContext(ctx, "review trigger: refresh named PR failed; using stored facts", "session", workerID, "err", err)

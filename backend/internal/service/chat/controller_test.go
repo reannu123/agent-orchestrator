@@ -7480,3 +7480,59 @@ func TestStartRejectsProviderPermissionBeforeDriverLaunch(t *testing.T) {
 		t.Fatal("unsupported permission reached provider launch")
 	}
 }
+
+func TestBoundReviewerResumeUsesPinnedSettingsAndRejectsTurnSettingChanges(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	now := time.Now().UTC()
+	review := domain.Review{
+		ID: "bound-review", SessionID: testSession, ProjectID: testProject,
+		Harness: domain.ReviewerCodex, InterfaceMode: domain.ReviewerInterfaceChat,
+		ProviderConversationID: "thread-1", CreatedAt: now, UpdatedAt: now,
+		LaunchBinding: domain.ReviewerLaunchBinding{AccountID: "enrolled-reviewer", Model: "gpt-6.2-sol", Effort: "low"},
+	}
+	if err := st.UpsertReview(ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := st.CreateReviewConversation(ctx, "review-conversation", review.ID, testProject, testSession, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetConversationSettings(ctx, conv.ID, domain.ConversationSettings{
+		Model: "previous-default", ReasoningEffort: "high", ApprovalMode: domain.PermissionModeBypassPermissions,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	var resumed ports.ChatResumeConfig
+	svc := chatsvc.New(chatsvc.Options{
+		Store: st, Sessions: st,
+		Drivers: fakeRegistry{driver: fakeDriver{conv: newFakeConversation(), resumeCfg: &resumed}},
+		Log:     slog.New(slog.DiscardHandler),
+		NewID:   func() string { return "bound-controller-generation" },
+	})
+	owner := domain.ReviewConversationOwner(review.ID)
+	t.Cleanup(func() { _ = svc.StopForOwner(ctx, owner) })
+	controller, err := svc.Start(ctx, chatsvc.StartConfig{
+		Owner: owner, SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+		WorkspacePath: t.TempDir(), Env: map[string]string{"CODEX_HOME": "/accounts/reviewer"},
+		ProviderConversationID: review.ProviderConversationID, PinnedReviewerSettings: true,
+		Model: review.LaunchBinding.Model, Effort: review.LaunchBinding.Effort, Permissions: ports.PermissionModeAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.SessionID != domain.SessionID("review-"+review.ID) || resumed.Env["CODEX_HOME"] != "/accounts/reviewer" ||
+		!resumed.PinnedReviewerSettings || !resumed.ReadOnly || resumed.FreshIfMissing ||
+		resumed.Model != review.LaunchBinding.Model || resumed.Effort != review.LaunchBinding.Effort ||
+		resumed.Permissions != ports.PermissionModeAuto {
+		t.Fatalf("unexpected reviewer resume: model=%q effort=%q", resumed.Model, resumed.Effort)
+	}
+	settings := controller.Settings()
+	if settings.Model != review.LaunchBinding.Model || settings.ReasoningEffort != review.LaunchBinding.Effort {
+		t.Fatalf("reviewer turn settings changed on recovery: %+v", settings)
+	}
+	settings.ReasoningEffort = "high"
+	if _, err := svc.SetTurnSettingsForOwner(ctx, owner, settings); !errors.Is(err, chatsvc.ErrReviewerSettingsFixed) {
+		t.Fatalf("bound reviewer accepted a different effort: %v", err)
+	}
+}

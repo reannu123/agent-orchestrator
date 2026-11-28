@@ -549,3 +549,53 @@ func TestReviewsListIncludesEveryActiveReviewer(t *testing.T) {
 		t.Fatalf("body = %s, want an empty activeReviewers array, never null", body)
 	}
 }
+
+func TestReviewTriggerForwardsBoundReviewer(t *testing.T) {
+	svc := &fakeReviewService{}
+	srv := newReviewTestServer(t, svc)
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/trigger",
+		`{"harness":"codex","interfaceMode":"chat","reviewerAccountId":"enrolled-reviewer","expectedHeadSha":"`+sha+`","prUrl":"https://github.com/o/r/pull/1","agentConfig":{"model":"gpt-6.2-sol","effort":"low"}}`)
+	if status != http.StatusCreated || svc.triggerRequest.ReviewerAccountID != "enrolled-reviewer" ||
+		svc.triggerRequest.ExpectedHeadSHA != sha || svc.triggeredMode != domain.ReviewerInterfaceChat ||
+		svc.triggeredConfig.Model != "gpt-6.2-sol" || svc.triggeredConfig.Effort != "low" {
+		t.Fatalf("trigger status=%d body=%s", status, body)
+	}
+}
+
+func TestReviewTriggerBoundReviewerErrorCodes(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{reviewsvc.ErrReviewerAccountUnsupported, http.StatusUnprocessableEntity, "REVIEW_ACCOUNT_UNSUPPORTED"},
+		{reviewsvc.ErrReviewerAccountUnavailable, http.StatusConflict, "REVIEW_ACCOUNT_UNAVAILABLE"},
+		{reviewsvc.ErrReviewHeadMismatch, http.StatusConflict, "REVIEW_HEAD_MISMATCH"},
+		{ports.ErrChatPinnedSettings, http.StatusUnprocessableEntity, "REVIEW_SETTINGS_UNAVAILABLE"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := newReviewTestServer(t, &fakeReviewService{triggerErr: fmt.Errorf("private provider output: %w", tc.err)})
+			body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/trigger", "{}")
+			assertErrorCode(t, body, status, tc.status, tc.code)
+			if strings.Contains(string(body), "private provider output") {
+				t.Fatal("response exposed private provider output")
+			}
+		})
+	}
+}
+
+func TestReviewTriggerRejectsEmptyExplicitBinding(t *testing.T) {
+	for _, account := range []string{`""`, `" "`, `null`, `42`} {
+		t.Run(account, func(t *testing.T) {
+			svc := &fakeReviewService{}
+			srv := newReviewTestServer(t, svc)
+			body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/trigger",
+				`{"harness":"codex","reviewerAccountId":`+account+`}`)
+			assertErrorCode(t, body, status, http.StatusUnprocessableEntity, "REVIEW_ACCOUNT_UNSUPPORTED")
+			if svc.triggeredHarness != "" {
+				t.Fatal("invalid binding reached the review service")
+			}
+		})
+	}
+}

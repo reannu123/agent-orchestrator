@@ -44,6 +44,15 @@ type Review struct {
 
 	// IsArchived retires the reviewer surface without deleting its history.
 	IsArchived bool `json:"-"`
+	// LaunchBinding is the explicit account and settings of this Chat launch.
+	LaunchBinding ReviewerLaunchBinding `json:"-"`
+}
+
+// ReviewerLaunchBinding identifies a managed Codex account and its pinned settings.
+type ReviewerLaunchBinding struct {
+	AccountID string
+	Model     string
+	Effort    string
 }
 
 // ReviewerInterfaceMode selects the durable UI surface for a reviewer.

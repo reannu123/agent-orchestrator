@@ -88,3 +88,53 @@ func TestCustomCodexModelProviderStartsOnSignedOutDefault(t *testing.T) {
 		t.Fatalf("bind with a custom provider = %q, %v; want %q", store.bindings["litellm"], err, device)
 	}
 }
+
+type reviewerCodexProvider struct{ fakeCodex }
+
+func (p *reviewerCodexProvider) ReviewerIdentity(ctx context.Context, home string) (domain.AgentAccountIdentityCheck, error) {
+	return p.Identity(ctx, home)
+}
+
+func (*reviewerCodexProvider) LaunchEnv(home string) map[string]string {
+	return map[string]string{"CODEX_HOME": home, "OPENAI_API_KEY": ""}
+}
+
+func TestReviewerLaunchEnvUsesOnlyExplicitEnrolledLogin(t *testing.T) {
+	ctx := context.Background()
+	codex := domain.AgentAccountProviderCodex
+	store := &memStore{
+		accounts: []domain.AgentAccount{
+			{ID: "worker", Provider: codex, Home: "/accounts/worker", Email: "worker@example.com"},
+			{ID: "review", Provider: codex, Home: "/accounts/review", Email: "review@example.com"},
+			{ID: "other-provider", Provider: domain.AgentAccountProviderClaude, Home: "/accounts/claude", Email: "review@example.com"},
+		},
+		defaults: map[domain.AgentAccountProvider]string{codex: "review"},
+		bindings: map[domain.SessionID]string{"worker-1": "worker"},
+	}
+	provider := &reviewerCodexProvider{}
+	provider.signedInAs = map[string]string{"/accounts/review": "review@example.com", "/accounts/worker": "worker@example.com"}
+	svc := New(store, []ports.AgentAccountProviderCLI{provider}, t.TempDir(), nil, nil)
+	assertReviewer := func() {
+		t.Helper()
+		env, err := svc.ReviewerLaunchEnv(ctx, "review")
+		if err != nil || env["CODEX_HOME"] != "/accounts/review" || store.bindings["worker-1"] != "worker" || len(store.bindings) != 1 {
+			t.Fatalf("reviewer account launch changed ownership or used the wrong login: %v", err)
+		}
+	}
+	assertReviewer()
+	store.defaults[codex] = "worker"
+	assertReviewer()
+	for _, id := range []string{"", "missing", "/accounts/review", domain.DeviceAgentAccountID(codex), "other-provider"} {
+		if env, err := svc.ReviewerLaunchEnv(ctx, id); !errors.Is(err, ports.ErrAgentAccountUnknown) || env != nil {
+			t.Fatalf("explicit account should be rejected: %v", err)
+		}
+	}
+	provider.signedInAs["/accounts/review"] = "different@example.com"
+	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env != nil {
+		t.Fatalf("identity mismatch should be rejected: %v", err)
+	}
+	provider.failing = map[string]bool{"/accounts/review": true}
+	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env != nil {
+		t.Fatalf("failed fresh identity probe should be rejected: %v", err)
+	}
+}

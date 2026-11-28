@@ -280,6 +280,8 @@ type RestoreReviewerResult struct {
 // TriggerOptions selects the reviewer, its surface, and the same-commit policy
 // for one trigger.
 type TriggerOptions struct {
+	ReviewerAccountID string
+	ExpectedHeadSHA   string
 	// Harness and Config override the resolved reviewer for this pass only.
 	Harness            domain.ReviewerHarness
 	Config             domain.AgentConfig
@@ -304,6 +306,31 @@ type TriggerOptions struct {
 	// the worker's branch just before this trigger and found none, so a
 	// no-PR error may say so.
 	BranchPRLookupFoundNone bool
+}
+
+var (
+	ErrReviewerAccountUnsupported = errors.New("explicit reviewer binding requires a managed Codex Chat reviewer with a model, effort, pull request and full expected head SHA")
+	ErrReviewerAccountUnavailable = errors.New("the enrolled reviewer account is unavailable")
+	ErrReviewHeadMismatch         = errors.New("the pull request no longer has the expected review head")
+)
+
+type reviewerAccountResolver interface {
+	ResolveReviewerAccount(stdctx.Context, string) (map[string]string, error)
+}
+
+func (e *Engine) resolveReviewerAccount(ctx stdctx.Context, binding domain.ReviewerLaunchBinding) (map[string]string, error) {
+	resolver, ok := e.launcher.(reviewerAccountResolver)
+	if !ok || e.launcher.InterfaceMode(domain.ReviewerCodex) != domain.ReviewerInterfaceChat {
+		return nil, ErrReviewerAccountUnsupported
+	}
+	env, err := resolver.ResolveReviewerAccount(ctx, binding.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if env["CODEX_HOME"] == "" {
+		return nil, ErrReviewerAccountUnavailable
+	}
+	return env, nil
 }
 
 // TriggerWithOptions starts reviews for every PR on the worker session that needs review.
@@ -339,6 +366,24 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	if source == domain.ReviewTriggerAuto && mode != "" {
 		return TriggerResult{}, fmt.Errorf("%w: automatic review cannot override interface mode", ErrInvalid)
+	}
+
+	binding := domain.ReviewerLaunchBinding{
+		AccountID: opts.ReviewerAccountID,
+		Model:     overrideConfig.Model,
+		Effort:    overrideConfig.Effort,
+	}
+	bound := binding.AccountID != ""
+	expectedSHA := strings.TrimSpace(opts.ExpectedHeadSHA)
+	if bound {
+		if source == domain.ReviewTriggerAuto || override != domain.ReviewerCodex ||
+			mode != domain.ReviewerInterfaceChat || strings.TrimSpace(opts.PRURL) == "" ||
+			strings.TrimSpace(binding.Model) == "" || strings.TrimSpace(binding.Effort) == "" ||
+			len(expectedSHA) != 40 || strings.Trim(expectedSHA, "0123456789abcdefABCDEF") != "" {
+			return TriggerResult{}, ErrReviewerAccountUnsupported
+		}
+	} else if expectedSHA != "" {
+		return TriggerResult{}, ErrReviewerAccountUnsupported
 	}
 
 	// Serialise concurrent triggers for this worker so the idempotency check
@@ -408,6 +453,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if len(only) == 0 {
 			return TriggerResult{}, fmt.Errorf("%w: pull request %s is not tracked for worker %q", ErrNotFound, want, workerID)
 		}
+		if expectedSHA != "" && (len(only) != 1 || only[0].Closed || only[0].Merged || !strings.EqualFold(only[0].HeadSHA, expectedSHA)) {
+			return TriggerResult{}, ErrReviewHeadMismatch
+		}
 		prs = only
 	}
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
@@ -441,6 +489,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		config = mergeReviewerAgentConfig(config, overrideConfig)
 		hasConfigOverride = config != resolvedConfig
 	}
+	var accountEnv map[string]string
+	if bound {
+		config = domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}
+		accountEnv, err = e.resolveReviewerAccount(ctx, binding)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+	}
 	reviewRows, err := e.store.ListReviewsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
@@ -470,8 +526,8 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, err
 	}
 	modeChanging := hasReview && reviewRow.InterfaceMode != "" && reviewRow.InterfaceMode != selectedMode
-	secondOpinionOverride := hasConfigOverride || (modeChanging && mode != "")
-	if modeChanging {
+	secondOpinionOverride := hasConfigOverride || bound || (modeChanging && mode != "")
+	if modeChanging || bound || reviewRow.LaunchBinding.AccountID != "" {
 		hasConfigOverride = true
 	}
 	// Settle any run the next reaper pass would end, so this
@@ -496,6 +552,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, fmt.Errorf("%w: %s is still stopping its previous review; try again in a few seconds", ErrReviewAlreadyRunning, harness)
 	}
 	hadRunningReviewer := HasRunningRun(runs, harness)
+	if hadRunningReviewer && (bound || reviewRow.LaunchBinding.AccountID != "") {
+		if source == domain.ReviewTriggerAuto {
+			return TriggerResult{SkipReason: "reviewer_running"}, nil
+		}
+		return TriggerResult{}, ErrReviewAlreadyRunning
+	}
 	reviews := Plan(prs, runs)
 	if source == domain.ReviewTriggerAuto || opts.Rerun {
 		planner := Plan
@@ -611,7 +673,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		reviews = replaceReviewLatestRun(reviews, reviewState.PRURL, reviewState.TargetSHA, run)
 	}
 	if len(created) == 0 && len(restarted) == 0 {
-		if modeChanging && mode == "" {
+		if modeChanging && mode == "" && reviewRow.LaunchBinding.AccountID == "" {
 			if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
 				return TriggerResult{}, err
 			}
@@ -630,7 +692,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.ProviderConversationID = ""
 			reviewRow.ControllerGeneration = ""
 		}
-		if opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
+		if bound || opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
 			return TriggerResult{}, nothingToReviewError(reviews, runs, harness, opts.Rerun, noOpenPR)
 		}
 		return TriggerResult{Run: firstReusableRun(reviews), ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: false, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
@@ -673,7 +735,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				previousReview.ControllerGeneration = ""
 				previousReview.ReviewerActivityState = domain.ActivityExited
 			}
-			if previousReview.IsArchived || modeChanging || (hasConfigOverride && selectedMode == domain.ReviewerInterfaceChat) {
+			if previousReview.IsArchived || modeChanging || bound || previousReview.LaunchBinding.AccountID != "" || (hasConfigOverride && selectedMode == domain.ReviewerInterfaceChat) {
 				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, rollbackNow); rollbackErr != nil {
 					cause = errors.Join(cause, fmt.Errorf("restore previous reviewer surface: %w", rollbackErr))
 				} else if !ok {
@@ -722,11 +784,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		defer releaseHarness()
 		if err := e.launcher.Preflight(ctx, harness, worker.Metadata.WorkspacePath, selectedMode); err != nil {
+			if bound {
+				err = errors.New("bound reviewer Chat is not ready")
+			}
 			return TriggerResult{}, failRuns(domain.ReviewFailurePreflightFailed, fmt.Errorf("reviewer preflight: %w", err))
 		}
 		// A review owns one Chat controller. Stop it while its durable fence
 		// still belongs to it before a config replacement claims a new epoch.
-		if hasConfigOverride && !modeChanging && selectedMode == domain.ReviewerInterfaceChat {
+		if hasConfigOverride && ((!modeChanging && selectedMode == domain.ReviewerInterfaceChat) || previousReview.LaunchBinding.AccountID != "") {
 			if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
 				return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
 			}
@@ -737,21 +802,44 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if err := e.markRunsRelaunching(ctx, restarted, launchID, config.Model); err != nil {
 			return TriggerResult{}, rollbackReplacement(err)
 		}
-		reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, launchAgentSessionID, launchID, "", now)
-		if err != nil {
-			return TriggerResult{}, rollbackReplacement(err)
-		}
-		if reviewRow.IsArchived {
-			// Chat must be active before its controller can claim ownership. Only
-			// reopen once launch work is due; rollback restores the archive on failure.
+		if bound || previousReview.LaunchBinding.AccountID != "" {
+			// Publish the new launch and its binding together. Recovery must
+			// never see this launch ID paired with the previous conversation.
+			reviewRow.InterfaceMode = selectedMode
+			reviewRow.ReviewerLaunchID = launchID
+			reviewRow.LaunchBinding = domain.ReviewerLaunchBinding{}
+			if bound {
+				reviewRow.LaunchBinding = binding
+			}
+			reviewRow.ReviewerHandleID = ""
+			reviewRow.AgentSessionID = ""
+			reviewRow.ProviderConversationID = ""
+			reviewRow.ControllerGeneration = ""
+			reviewRow.ControllerError = ""
 			reviewRow.IsArchived = false
 			reviewRow.ReviewerActivityState = domain.ActivityActive
-			if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+			if ok, err := e.store.RestoreReviewLaunchState(ctx, reviewRow, now); err != nil {
+				return TriggerResult{}, rollbackReplacement(err)
+			} else if !ok {
+				return TriggerResult{}, rollbackReplacement(ErrNotFound)
+			}
+		} else {
+			reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, launchAgentSessionID, launchID, "", now)
+			if err != nil {
 				return TriggerResult{}, rollbackReplacement(err)
 			}
-		}
-		if err := e.setReviewerInterfaceMode(ctx, reviewRow.ID, selectedMode, now); err != nil {
-			return TriggerResult{}, rollbackReplacement(err)
+			if reviewRow.IsArchived {
+				// Chat must be active before its controller can claim ownership. Only
+				// reopen once launch work is due; rollback restores the archive on failure.
+				reviewRow.IsArchived = false
+				reviewRow.ReviewerActivityState = domain.ActivityActive
+				if err := e.store.UpsertReview(ctx, reviewRow); err != nil {
+					return TriggerResult{}, rollbackReplacement(err)
+				}
+			}
+			if err := e.setReviewerInterfaceMode(ctx, reviewRow.ID, selectedMode, now); err != nil {
+				return TriggerResult{}, rollbackReplacement(err)
+			}
 		}
 		projectEnv, err := e.projectEnv(ctx, worker.ProjectID)
 		if err != nil {
@@ -759,6 +847,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, launchAgentSessionID, launchID)
 		launchSpec.ProjectEnv = projectEnv
+		launchSpec.ReviewerAccountEnv = accountEnv
 		launchSpec.InterfaceMode = selectedMode
 		launchSpec.DeferInitialMessage = deferInitialMessage
 		if selectedMode == domain.ReviewerInterfaceChat && !hasConfigOverride {
@@ -1217,6 +1306,22 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 }
 
 func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker domain.SessionRecord, review domain.Review, previousRuns []domain.ReviewRun) (RestoreReviewerResult, error) {
+	var accountEnv map[string]string
+	var config domain.AgentConfig
+	if binding := review.LaunchBinding; binding.AccountID != "" {
+		if review.Harness != domain.ReviewerCodex || review.InterfaceMode != domain.ReviewerInterfaceChat || binding.Model == "" || binding.Effort == "" {
+			return RestoreReviewerResult{}, ErrReviewerAccountUnsupported
+		}
+		if review.ProviderConversationID == "" {
+			return RestoreReviewerResult{}, errors.New("bound reviewer has no persisted Chat conversation to restore")
+		}
+		var err error
+		accountEnv, err = e.resolveReviewerAccount(ctx, binding)
+		if err != nil {
+			return RestoreReviewerResult{}, err
+		}
+		config = domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}
+	}
 	if review.ReviewerHandleID != "" {
 		alive, err := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
 		if err != nil {
@@ -1253,7 +1358,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 		return RestoreReviewerResult{}, err
 	}
 	defer releaseHarness()
-	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
+	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, ReviewerAccountEnv: accountEnv, AgentConfig: config, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
 	if err != nil {
 		return RestoreReviewerResult{}, fmt.Errorf("restore reviewer: %w", err)
 	}
@@ -1305,6 +1410,9 @@ func (e *Engine) restoreReviewerLocked(
 	}
 	if hasReview && reviewRow.IsArchived {
 		return RestoreReviewerResult{}, nil
+	}
+	if hasReview && reviewRow.LaunchBinding.AccountID != "" {
+		return e.restorePersistedChatReviewerLocked(ctx, worker, reviewRow, reviewRunsForReview(runs, reviewRow.ID))
 	}
 	previousRuns := reviewRunsForHarness(runs, harness)
 	if !hasReview && len(previousRuns) == 0 {
@@ -2136,6 +2244,7 @@ func (e *Engine) upsertReview(ctx stdctx.Context, worker domain.SessionRecord, h
 		review.ProviderConversationID = existing.ProviderConversationID
 		review.ControllerGeneration = existing.ControllerGeneration
 		review.ControllerError = existing.ControllerError
+		review.LaunchBinding = existing.LaunchBinding
 	}
 	if err := e.store.UpsertReview(ctx, review); err != nil {
 		return domain.Review{}, err
