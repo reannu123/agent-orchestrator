@@ -916,6 +916,11 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		launch, err := e.launcher.Spawn(ctx, launchSpec)
 		if err != nil {
+			if bindingCheckpoint && selectedMode == domain.ReviewerInterfaceChat {
+				// Spawn can fail after Chat starts, before it returns a handle.
+				// Confirm shutdown before restoring the prior thread.
+				handleID = reviewerChatHandlePrefix + launchSpec.ReviewSessionID
+			}
 			return TriggerResult{}, rollbackReplacement(fmt.Errorf("launch reviewer: %w", err))
 		}
 		handleID = launch.HandleID

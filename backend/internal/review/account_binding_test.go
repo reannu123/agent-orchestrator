@@ -15,12 +15,13 @@ import (
 
 type boundReviewChat struct {
 	sqliteReviewChatController
-	beforeStart  func(ReviewerChatStart)
-	preflightErr error
-	startErr     error
-	alive        bool
-	stopCount    int
-	stopErr      error
+	beforeStart    func(ReviewerChatStart)
+	preflightErr   error
+	startErr       error
+	initialSendErr error
+	alive          bool
+	stopCount      int
+	stopErr        error
 }
 
 func (c *boundReviewChat) PreflightReviewChat(context.Context, domain.AgentHarness, string) error {
@@ -40,6 +41,12 @@ func (c *boundReviewChat) StartReviewChat(ctx context.Context, cfg ReviewerChatS
 		return "", err
 	}
 	c.alive = true
+	if c.initialSendErr != nil {
+		// Like the daemon adapter, try stopping after a failed dispatch and
+		// return a launch error without a handle even if stop also fails.
+		_ = c.StopReviewChat(ctx, cfg.ReviewID)
+		return "", c.initialSendErr
+	}
 	return providerID, nil
 }
 
@@ -190,15 +197,17 @@ func (s *boundReviewWriteFailure) TransitionReviewRun(ctx context.Context, id st
 
 func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 	for _, tc := range []struct {
-		name, operation string
-		previousUnbound bool
-		shutdownFails   bool
+		name, operation  string
+		previousUnbound  bool
+		shutdownFails    bool
+		initialSendFails bool
 	}{
 		{name: "supersede older runs", operation: "supersede older runs"},
 		{name: "persist review", operation: "persist review"},
 		{name: "mark run running", operation: "mark run running"},
 		{name: "restore unbound reviewer", operation: "persist review", previousUnbound: true},
 		{name: "shutdown unconfirmed", operation: "persist review", shutdownFails: true},
+		{name: "initial send and shutdown fail", shutdownFails: true, initialSendFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -241,6 +250,11 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 
 			fault := &boundReviewWriteFailure{Store: store, operation: tc.operation, err: errors.New("post-spawn write failed")}
 			chat := &boundReviewChat{sqliteReviewChatController: sqliteReviewChatController{store: store}, alive: true}
+			extraStop := 0
+			if tc.initialSendFails {
+				chat.initialSendErr = errors.New("initial send failed")
+				extraStop = 1
+			}
 			chat.beforeStart = func(cfg ReviewerChatStart) {
 				row, found, err := store.GetReviewByID(ctx, cfg.ReviewID)
 				if err != nil || !found || row.LaunchBinding.AccountID != "replacement-account" ||
@@ -280,7 +294,12 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 			}
 			_, err = engine.TriggerWithOptions(ctx, worker.ID, opts)
 			if tc.shutdownFails {
-				if !errors.Is(err, fault.err) || !errors.Is(err, chat.stopErr) || !chat.alive || chat.stopCount != 2 {
+				gotLaunchError := errors.Is(err, fault.err)
+				if tc.initialSendFails {
+					// The launcher redacts provider errors for bound reviews.
+					gotLaunchError = err != nil && strings.Contains(err.Error(), "bound reviewer Chat could not start or resume")
+				}
+				if !gotLaunchError || !errors.Is(err, chat.stopErr) || !chat.alive || chat.stopCount != 2+extraStop {
 					t.Fatalf("expected failed replacement with a surviving host: stops=%d alive=%v err=%v", chat.stopCount, chat.alive, err)
 				}
 				pending, found, err := store.GetReviewByID(ctx, previous.ID)
@@ -294,17 +313,17 @@ func TestBoundReviewerPostSpawnFailureRestoresPreviousLaunch(t *testing.T) {
 				// surviving host, even though both passes use the same account.
 				chat.beforeStart = func(ReviewerChatStart) { t.Fatal("restore adopted a surviving replacement host") }
 				engine = New(Deps{Store: fault, Sessions: store, PRs: prAt(sha), Launcher: launcher})
-				if err := engine.RecoverChatReviewers(ctx); err == nil || !chat.alive || chat.stopCount != 3 {
+				if err := engine.RecoverChatReviewers(ctx); err == nil || !chat.alive || chat.stopCount != 3+extraStop {
 					t.Fatalf("boot recovery did not retry shutdown: stops=%d alive=%v err=%v", chat.stopCount, chat.alive, err)
 				}
-				if result, err := engine.RestoreReviewer(ctx, worker.ID); err == nil || result.Restored || chat.stopCount != 4 {
+				if result, err := engine.RestoreReviewer(ctx, worker.ID); err == nil || result.Restored || chat.stopCount != 4+extraStop {
 					t.Fatalf("explicit restore did not retry shutdown: %+v, %v", result, err)
 				}
-				if _, err := engine.TriggerWithOptions(ctx, worker.ID, opts); !errors.Is(err, errFailedReplacementShutdown) || chat.stopCount != 5 {
+				if _, err := engine.TriggerWithOptions(ctx, worker.ID, opts); !errors.Is(err, errFailedReplacementShutdown) || chat.stopCount != 5+extraStop {
 					t.Fatalf("trigger did not honor the pending shutdown fence: %v", err)
 				}
 				chat.stopErr = nil
-				if result, err := engine.RestoreReviewer(ctx, worker.ID); err != nil || result.Restored || chat.alive || chat.stopCount != 6 {
+				if result, err := engine.RestoreReviewer(ctx, worker.ID); err != nil || result.Restored || chat.alive || chat.stopCount != 6+extraStop {
 					t.Fatalf("confirmed shutdown did not retire the replacement: %+v, %v", result, err)
 				}
 				retired, found, err := store.GetReviewByID(ctx, previous.ID)
