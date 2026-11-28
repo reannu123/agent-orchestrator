@@ -578,29 +578,29 @@ func (s *Service) DefaultLaunchEnv(ctx context.Context, harness domain.AgentHarn
 
 // ReviewerLaunchEnv resolves an enrolled Codex login without reading or changing
 // a worker binding or the provider default. Require a fresh identity check.
-func (s *Service) ReviewerLaunchEnv(ctx context.Context, accountID string) (map[string]string, error) {
+func (s *Service) ReviewerLaunchEnv(ctx context.Context, accountID string) (ports.ReviewerAccountLaunch, error) {
 	account, err := s.find(ctx, accountID)
 	provider := s.providers[domain.AgentAccountProviderCodex]
 	if err != nil || provider == nil || account.Provider != domain.AgentAccountProviderCodex ||
 		account.Device() || account.Email == "" || s.beingRemoved(account.ID) {
-		return nil, ports.ErrAgentAccountUnknown
+		return ports.ReviewerAccountLaunch{}, ports.ErrAgentAccountUnknown
 	}
 	managed, ok := provider.(interface {
 		ReviewerIdentity(context.Context, string) (domain.AgentAccountIdentityCheck, error)
 	})
 	if !ok {
-		return nil, ports.ErrAgentAccountUnknown
+		return ports.ReviewerAccountLaunch{}, ports.ErrAgentAccountUnknown
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	identity, err := managed.ReviewerIdentity(checkCtx, account.Home)
 	if err != nil || !identity.SignedIn || !strings.EqualFold(identity.Email, account.Email) {
-		return nil, ports.ErrAgentAccountSignedOut
+		return ports.ReviewerAccountLaunch{}, ports.ErrAgentAccountSignedOut
 	}
 	if err := provider.Prepare(account.Home); err != nil || s.beingRemoved(account.ID) {
-		return nil, ports.ErrAgentAccountSignedOut
+		return ports.ReviewerAccountLaunch{}, ports.ErrAgentAccountSignedOut
 	}
-	return provider.LaunchEnv(account.Home), nil
+	return ports.ReviewerAccountLaunch{Env: provider.LaunchEnv(account.Home), Email: account.Email}, nil
 }
 
 // SetDefaultChanged late-binds what must hear that the account new sessions of

@@ -1881,16 +1881,17 @@ func TestBoundReviewerRequiresExactProviderSettings(t *testing.T) {
 				d, srv := newTestDriver(t)
 				srv.mu.Lock()
 				srv.responses[method] = tc.response
+				srv.responses["account/read"] = boundReviewerAccountResponse
 				srv.mu.Unlock()
 				var conv ports.ChatConversation
 				var err error
 				if method == "thread/start" {
 					conv, err = d.Start(context.Background(), ports.ChatStartConfig{
-						PinnedReviewerSettings: true, WorkspacePath: "/tmp/ws", Model: "gpt-6.2-sol", Effort: "low", ReadOnly: true,
+						PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test", WorkspacePath: "/tmp/ws", Model: "gpt-6.2-sol", Effort: "low", ReadOnly: true,
 					})
 				} else {
 					conv, err = d.Resume(context.Background(), ports.ChatResumeConfig{
-						PinnedReviewerSettings: true, ProviderConversationID: "thread-1", WorkspacePath: "/tmp/ws",
+						PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test", ProviderConversationID: "thread-1", WorkspacePath: "/tmp/ws",
 						Model: "gpt-6.2-sol", Effort: "low", ReadOnly: true,
 					})
 				}
@@ -1924,10 +1925,11 @@ func TestBoundReviewerRequiresExactProviderSettings(t *testing.T) {
 func TestBoundReviewerResumeDoesNotReplaceMissingThread(t *testing.T) {
 	d, srv := newTestDriver(t)
 	srv.mu.Lock()
+	srv.responses["account/read"] = boundReviewerAccountResponse
 	srv.failures["thread/resume"] = `{"code":-32602,"message":"thread not found"}`
 	srv.mu.Unlock()
 	_, err := d.Resume(context.Background(), ports.ChatResumeConfig{
-		PinnedReviewerSettings: true, FreshIfMissing: true, ProviderConversationID: "thread-1",
+		PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test", FreshIfMissing: true, ProviderConversationID: "thread-1",
 		WorkspacePath: "/tmp/ws", Model: "gpt-6.2-sol", Effort: "low",
 	})
 	if !errors.Is(err, ports.ErrChatResumeFailed) || !codexThreadMissing(err) {
@@ -1938,6 +1940,92 @@ func TestBoundReviewerResumeDoesNotReplaceMissingThread(t *testing.T) {
 	for _, f := range srv.seen {
 		if f.Method == "thread/start" {
 			t.Fatal("bound reviewer fell back to a different thread")
+		}
+	}
+}
+
+const boundReviewerAccountResponse = `{"account":{"type":"chatgpt","email":"Reviewer@example.test","planType":"pro"},"requiresOpenaiAuth":true}`
+
+func TestBoundReviewerChecksIdentityOnActualConnection(t *testing.T) {
+	for _, mode := range []string{"start", "resume", "live reconnect"} {
+		for _, account := range []struct {
+			name     string
+			response string
+			wantErr  bool
+		}{
+			{"enrolled", boundReviewerAccountResponse, false},
+			{"different login", `{"account":{"type":"chatgpt","email":"changed@example.test"}}`, true},
+			{"signed out", `{"account":null,"requiresOpenaiAuth":true}`, true},
+			{"API key", `{"account":{"type":"apiKey"}}`, true},
+			{"probe failed", "", true},
+		} {
+			t.Run(mode+"/"+account.name, func(t *testing.T) {
+				d, srv := newTestDriver(t)
+				srv.mu.Lock()
+				srv.responses["thread/start"] = `{"thread":{"id":"thread-1"},"model":"gpt-6.2-sol","reasoningEffort":"low"}`
+				srv.responses["thread/resume"] = `{"model":"gpt-6.2-sol","reasoningEffort":"low"}`
+				if account.response != "" {
+					srv.responses["account/read"] = account.response
+				} else {
+					srv.failures["account/read"] = `{"code":-32601,"message":"private provider response"}`
+				}
+				srv.mu.Unlock()
+				ctx := context.Background()
+				var conv ports.ChatConversation
+				var err error
+				if mode == "start" {
+					conv, err = d.Start(ctx, ports.ChatStartConfig{
+						WorkspacePath: t.TempDir(), PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test",
+						Model: "gpt-6.2-sol", Effort: "low",
+					})
+				} else {
+					if mode == "live reconnect" {
+						srv.replyError("initialize", -32600, "Already initialized")
+						proc, spawnErr := d.spawn(ctx, "codex", "/tmp/ws", nil)
+						if spawnErr != nil {
+							t.Fatal(spawnErr)
+						}
+						d.persistent = true
+						d.connectHost = func(context.Context, persistenthost.Config) (*persistenthost.Transport, error) {
+							return &persistenthost.Transport{Stdin: proc.stdin, Stdout: proc.stdout, Reconnected: true, NextRequestID: 41}, nil
+						}
+					}
+					conv, err = d.Resume(ctx, ports.ChatResumeConfig{
+						SessionID: "review-test", DataDir: t.TempDir(), WorkspacePath: t.TempDir(), ProviderConversationID: "thread-1",
+						PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test", Model: "gpt-6.2-sol", Effort: "low",
+					})
+				}
+				if !srv.sentMethod("account/read") {
+					t.Fatal("reviewer connection did not verify identity")
+				}
+				if account.wantErr {
+					if err != ports.ErrChatReviewerAccountMismatch || conv != nil || srv.sentMethod("thread/start") || srv.sentMethod("thread/resume") {
+						t.Fatalf("unverified login was not safely refused: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conv.Close()
+				if mode == "live reconnect" {
+					if !conv.(*conversation).ReconnectedLive() || srv.sentMethod("thread/resume") {
+						t.Fatal("verified surviving host was not adopted directly")
+					}
+					return
+				}
+				srv.mu.Lock()
+				defer srv.mu.Unlock()
+				verified := false
+				for _, frame := range srv.seen {
+					if frame.Method == "account/read" {
+						verified = true
+					}
+					if (frame.Method == "thread/start" || frame.Method == "thread/resume") && !verified {
+						t.Fatal("thread opened before identity verification")
+					}
+				}
+			})
 		}
 	}
 }

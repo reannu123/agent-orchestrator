@@ -414,6 +414,12 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 		return nil, errors.New("persistent chat host already owns a provider conversation for a fresh session")
 	}
 
+	if cfg.PinnedReviewerSettings {
+		if err := verifyReviewerAccount(ctx, conv, cfg.ReviewerAccountEmail); err != nil {
+			return nil, err
+		}
+	}
+
 	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
 	conv.readOnly = cfg.ReadOnly
 	conv.disableNetwork = cfg.DisableNetwork
@@ -490,6 +496,11 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.PinnedReviewerSettings {
+		if err := verifyReviewerAccount(ctx, conv, cfg.ReviewerAccountEmail); err != nil {
+			return nil, err
+		}
 	}
 	if reconnected {
 		// The host preserved the already-initialized app-server connection and its
@@ -577,6 +588,23 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	}
 	conv.start(cfg.ProviderConversationID, resp.Model, resp.ReasoningEffort)
 	return conv, nil
+}
+
+// verifyReviewerAccount gates thread operations and live adoption on the
+// identity of the connection that would actually run the review.
+func verifyReviewerAccount(ctx context.Context, conv *conversation, expectedEmail string) error {
+	checkCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if expectedEmail != "" {
+		identity, err := readCodexAccount(checkCtx, conv.conn, false)
+		if err == nil && identity.Authentication == domain.AgentAuthenticationAuthorized &&
+			identity.Method == domain.CodexAuthMethodChatGPT && identity.Email != nil &&
+			strings.EqualFold(*identity.Email, expectedEmail) {
+			return nil
+		}
+	}
+	_ = conv.Terminate()
+	return ports.ErrChatReviewerAccountMismatch
 }
 
 // codexThreadMissing reports a thread/resume refused because Codex has no

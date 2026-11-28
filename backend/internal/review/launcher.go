@@ -66,18 +66,18 @@ type Launcher interface {
 
 // LaunchSpec is the engine's request to (re)launch a reviewer for one pass.
 type LaunchSpec struct {
-	RunID              string
-	BatchID            string
-	ReviewSessionID    string
-	LaunchID           string
-	WorkerID           domain.SessionID
-	ProjectID          domain.ProjectID
-	ProjectEnv         map[string]string
-	Harness            domain.ReviewerHarness
-	AgentConfig        domain.AgentConfig
-	ReviewerAccountEnv map[string]string
-	WorkspacePath      string
-	AgentSessionID     string
+	RunID           string
+	BatchID         string
+	ReviewSessionID string
+	LaunchID        string
+	WorkerID        domain.SessionID
+	ProjectID       domain.ProjectID
+	ProjectEnv      map[string]string
+	Harness         domain.ReviewerHarness
+	AgentConfig     domain.AgentConfig
+	ReviewerAccount ports.ReviewerAccountLaunch
+	WorkspacePath   string
+	AgentSessionID  string
 	// ProviderConversationID is the typed Chat driver's stable conversation id.
 	// Terminal reviewers continue to use AgentSessionID.
 	ProviderConversationID string
@@ -120,6 +120,7 @@ type ReviewerChatStart struct {
 	SystemPrompt           string
 	ProviderConversationID string
 	PinnedSettings         bool
+	ReviewerAccountEmail   string
 }
 
 // ReviewerChatController is the narrow bridge from the review engine to the
@@ -163,7 +164,7 @@ type agentLauncher struct {
 	auth       agentAuthResolver
 	executable func() (string, error)
 	chat       ReviewerChatController
-	accountEnv func(context.Context, string) (map[string]string, error)
+	accountEnv func(context.Context, string) (ports.ReviewerAccountLaunch, error)
 	forceStop  forceStopHooks
 	stops      forceStopState
 }
@@ -190,17 +191,17 @@ func WithReviewerChat(chat ReviewerChatController) LauncherOption {
 }
 
 // WithReviewerAccountEnv resolves an enrolled reviewer account for this launch.
-func WithReviewerAccountEnv(resolve func(context.Context, string) (map[string]string, error)) LauncherOption {
+func WithReviewerAccountEnv(resolve func(context.Context, string) (ports.ReviewerAccountLaunch, error)) LauncherOption {
 	return func(l *agentLauncher) { l.accountEnv = resolve }
 }
 
-func (l *agentLauncher) ResolveReviewerAccount(ctx context.Context, id string) (map[string]string, error) {
+func (l *agentLauncher) ResolveReviewerAccount(ctx context.Context, id string) (ports.ReviewerAccountLaunch, error) {
 	if l.accountEnv == nil {
-		return nil, ErrReviewerAccountUnsupported
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnsupported
 	}
 	env, err := l.accountEnv(ctx, id)
 	if err != nil {
-		return nil, ErrReviewerAccountUnavailable
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnavailable
 	}
 	return env, nil
 }
@@ -485,7 +486,7 @@ func (l *agentLauncher) Spawn(ctx context.Context, spec LaunchSpec) (LaunchResul
 			return l.startReviewerChat(ctx, spec, inv, profile, false)
 		}
 	}
-	if spec.ReviewerAccountEnv != nil {
+	if spec.ReviewerAccount.Env != nil {
 		return LaunchResult{}, ErrReviewerAccountUnsupported
 	}
 	// A retained native id means this stable reviewer has provider-owned
@@ -505,7 +506,7 @@ func (l *agentLauncher) RestoreTerminal(ctx context.Context, spec LaunchSpec) (L
 			return l.startReviewerChat(ctx, spec, inv, profile, true)
 		}
 	}
-	if spec.ReviewerAccountEnv != nil {
+	if spec.ReviewerAccount.Env != nil {
 		return LaunchResult{}, ErrReviewerAccountUnsupported
 	}
 	return l.launchReviewerTerminalWithMode(ctx, spec, inv, true)
@@ -525,10 +526,10 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 		prompt = ""
 	}
 	env := l.runtimeEnv(ctx, spec, nil, nil)
-	for key, value := range spec.ReviewerAccountEnv {
+	for key, value := range spec.ReviewerAccount.Env {
 		env[key] = value
 	}
-	start := ReviewerChatStart{PinnedSettings: spec.ReviewerAccountEnv != nil, BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	start := ReviewerChatStart{ReviewerAccountEmail: spec.ReviewerAccount.Email, PinnedSettings: spec.ReviewerAccount.Env != nil, BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
@@ -536,6 +537,9 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	}
 	if err != nil {
 		if start.PinnedSettings {
+			if errors.Is(err, ports.ErrChatReviewerAccountMismatch) {
+				return LaunchResult{}, ErrReviewerAccountUnavailable
+			}
 			if errors.Is(err, ports.ErrChatPinnedSettings) {
 				return LaunchResult{}, ports.ErrChatPinnedSettings
 			}

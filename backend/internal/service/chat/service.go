@@ -893,6 +893,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		freshIfMissing = !cfg.PinnedReviewerSettings && (freshIfMissing || unanswered)
 		conv, err = resume(ctx, ports.ChatResumeConfig{
 			PinnedReviewerSettings: cfg.PinnedReviewerSettings,
+			ReviewerAccountEmail:   cfg.ReviewerAccountEmail,
 			SessionID:              hostID,
 			ProviderConversationID: cfg.ProviderConversationID,
 			FreshIfMissing:         freshIfMissing,
@@ -914,6 +915,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	} else {
 		conv, err = driver.Start(ctx, ports.ChatStartConfig{
 			PinnedReviewerSettings: cfg.PinnedReviewerSettings,
+			ReviewerAccountEmail:   cfg.ReviewerAccountEmail,
 			ProviderIDsScoped:      providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
 			SessionID:              hostID,
 			DataDir:                cfg.DataDir,

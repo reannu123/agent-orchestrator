@@ -7515,14 +7515,14 @@ func TestBoundReviewerResumeUsesPinnedSettingsAndRejectsTurnSettingChanges(t *te
 	controller, err := svc.Start(ctx, chatsvc.StartConfig{
 		Owner: owner, SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
 		WorkspacePath: t.TempDir(), Env: map[string]string{"CODEX_HOME": "/accounts/reviewer"},
-		ProviderConversationID: review.ProviderConversationID, PinnedReviewerSettings: true,
+		ProviderConversationID: review.ProviderConversationID, PinnedReviewerSettings: true, ReviewerAccountEmail: "reviewer@example.test",
 		Model: review.LaunchBinding.Model, Effort: review.LaunchBinding.Effort, Permissions: ports.PermissionModeAuto,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resumed.SessionID != domain.SessionID("review-"+review.ID) || resumed.Env["CODEX_HOME"] != "/accounts/reviewer" ||
-		!resumed.PinnedReviewerSettings || !resumed.ReadOnly || resumed.FreshIfMissing ||
+		!resumed.PinnedReviewerSettings || resumed.ReviewerAccountEmail != "reviewer@example.test" || !resumed.ReadOnly || resumed.FreshIfMissing ||
 		resumed.Model != review.LaunchBinding.Model || resumed.Effort != review.LaunchBinding.Effort ||
 		resumed.Permissions != ports.PermissionModeAuto {
 		t.Fatalf("unexpected reviewer resume: model=%q effort=%q", resumed.Model, resumed.Effort)

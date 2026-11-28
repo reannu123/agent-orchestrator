@@ -328,22 +328,22 @@ func (opts TriggerOptions) ValidateBoundReviewer() error {
 }
 
 type reviewerAccountResolver interface {
-	ResolveReviewerAccount(stdctx.Context, string) (map[string]string, error)
+	ResolveReviewerAccount(stdctx.Context, string) (ports.ReviewerAccountLaunch, error)
 }
 
-func (e *Engine) resolveReviewerAccount(ctx stdctx.Context, binding domain.ReviewerLaunchBinding) (map[string]string, error) {
+func (e *Engine) resolveReviewerAccount(ctx stdctx.Context, binding domain.ReviewerLaunchBinding) (ports.ReviewerAccountLaunch, error) {
 	resolver, ok := e.launcher.(reviewerAccountResolver)
 	if !ok || e.launcher.InterfaceMode(domain.ReviewerCodex) != domain.ReviewerInterfaceChat {
-		return nil, ErrReviewerAccountUnsupported
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnsupported
 	}
-	env, err := resolver.ResolveReviewerAccount(ctx, binding.AccountID)
+	account, err := resolver.ResolveReviewerAccount(ctx, binding.AccountID)
 	if err != nil {
-		return nil, err
+		return ports.ReviewerAccountLaunch{}, err
 	}
-	if env["CODEX_HOME"] == "" {
-		return nil, ErrReviewerAccountUnavailable
+	if account.Env["CODEX_HOME"] == "" || strings.TrimSpace(account.Email) == "" {
+		return ports.ReviewerAccountLaunch{}, ErrReviewerAccountUnavailable
 	}
-	return env, nil
+	return account, nil
 }
 
 // TriggerWithOptions starts reviews for every PR on the worker session that needs review.
@@ -499,10 +499,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		config = mergeReviewerAgentConfig(config, overrideConfig)
 		hasConfigOverride = config != resolvedConfig
 	}
-	var accountEnv map[string]string
+	var reviewerAccount ports.ReviewerAccountLaunch
 	if bound {
 		config = domain.AgentConfig{Model: binding.Model, Effort: binding.Effort}
-		accountEnv, err = e.resolveReviewerAccount(ctx, binding)
+		reviewerAccount, err = e.resolveReviewerAccount(ctx, binding)
 		if err != nil {
 			return TriggerResult{}, err
 		}
@@ -857,7 +857,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, launchAgentSessionID, launchID)
 		launchSpec.ProjectEnv = projectEnv
-		launchSpec.ReviewerAccountEnv = accountEnv
+		launchSpec.ReviewerAccount = reviewerAccount
 		launchSpec.InterfaceMode = selectedMode
 		launchSpec.DeferInitialMessage = deferInitialMessage
 		if selectedMode == domain.ReviewerInterfaceChat && !hasConfigOverride {
@@ -1316,7 +1316,7 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 }
 
 func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker domain.SessionRecord, review domain.Review, previousRuns []domain.ReviewRun) (RestoreReviewerResult, error) {
-	var accountEnv map[string]string
+	var reviewerAccount ports.ReviewerAccountLaunch
 	var config domain.AgentConfig
 	if binding := review.LaunchBinding; binding.AccountID != "" {
 		if review.Harness != domain.ReviewerCodex || review.InterfaceMode != domain.ReviewerInterfaceChat || binding.Model == "" || binding.Effort == "" {
@@ -1326,7 +1326,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 			return RestoreReviewerResult{}, errors.New("bound reviewer has no persisted Chat conversation to restore")
 		}
 		var err error
-		accountEnv, err = e.resolveReviewerAccount(ctx, binding)
+		reviewerAccount, err = e.resolveReviewerAccount(ctx, binding)
 		if err != nil {
 			return RestoreReviewerResult{}, err
 		}
@@ -1368,7 +1368,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 		return RestoreReviewerResult{}, err
 	}
 	defer releaseHarness()
-	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, ReviewerAccountEnv: accountEnv, AgentConfig: config, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
+	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, ReviewerAccount: reviewerAccount, AgentConfig: config, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
 	if err != nil {
 		return RestoreReviewerResult{}, fmt.Errorf("restore reviewer: %w", err)
 	}

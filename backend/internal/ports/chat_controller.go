@@ -30,6 +30,7 @@ type ChatControllerStart struct {
 	Owner domain.ConversationOwner
 	// PinnedReviewerSettings makes bound Codex reviewers use the durable launch settings when resuming.
 	PinnedReviewerSettings bool
+	ReviewerAccountEmail   string
 	ProjectID              domain.ProjectID
 	Kind                   domain.SessionKind
 	Harness                domain.AgentHarness

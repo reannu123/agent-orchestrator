@@ -311,9 +311,13 @@ var PermissionModesStrictestFirst = []PermissionMode{
 // ErrChatPinnedSettings means the provider did not honor the requested settings.
 var ErrChatPinnedSettings = errors.New("Codex did not confirm the requested reviewer model and reasoning effort")
 
+// ErrChatReviewerAccountMismatch reports that the connection did not prove the enrolled login.
+var ErrChatReviewerAccountMismatch = errors.New("Codex did not confirm the enrolled reviewer account")
+
 // ChatStartConfig is what a driver needs to open a new provider conversation.
 type ChatStartConfig struct {
 	PinnedReviewerSettings bool
+	ReviewerAccountEmail   string
 	SessionID              domain.SessionID
 	// DataDir is AO's state root. Provider bindings may write process-scoped
 	// configuration beneath it, but must never use the worktree or an OS-default
@@ -374,6 +378,7 @@ type ChatStartConfig struct {
 // ChatResumeConfig reattaches to a provider conversation after a restart.
 type ChatResumeConfig struct {
 	PinnedReviewerSettings bool
+	ReviewerAccountEmail   string
 	// ReconnectOnly forbids launching a replacement provider during a health check.
 	ReconnectOnly bool
 	// See ChatStartConfig.ProviderIDsScoped.

@@ -275,10 +275,14 @@ type accountClient struct {
 var _ ports.CodexAccountClient = (*accountClient)(nil)
 
 func (c *accountClient) Read(ctx context.Context, refreshToken bool) (ports.CodexAccountObservation, error) {
+	return readCodexAccount(ctx, c.conn, refreshToken)
+}
+
+func readCodexAccount(ctx context.Context, conn *conn, refreshToken bool) (ports.CodexAccountObservation, error) {
 	refresh := refreshToken
 	params := codexproto.GetAccountParams{RefreshToken: &refresh}
 	var response codexproto.GetAccountResponse
-	if err := c.conn.request(ctx, codexproto.MethodAccountRead, params, &response); err != nil {
+	if err := conn.request(ctx, codexproto.MethodAccountRead, params, &response); err != nil {
 		if isRevokedOAuthTokenError(err) {
 			return ports.CodexAccountObservation{}, ports.ErrCodexOAuthTokenRevoked
 		}

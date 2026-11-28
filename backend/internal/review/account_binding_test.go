@@ -9,6 +9,7 @@ import (
 
 	codexreview "github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer/codex"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
@@ -64,11 +65,11 @@ func TestBoundReviewerKeepsAccountAndSettingsAcrossRestart(t *testing.T) {
 		Config: domain.AgentConfig{Model: binding.Model, Effort: binding.Effort},
 	}
 	resolvable := true
-	resolve := func(_ context.Context, id string) (map[string]string, error) {
+	resolve := func(_ context.Context, id string) (ports.ReviewerAccountLaunch, error) {
 		if !resolvable || id != binding.AccountID {
-			return nil, errors.New("private provider output")
+			return ports.ReviewerAccountLaunch{}, errors.New("private provider output")
 		}
-		return map[string]string{"CODEX_HOME": "/accounts/reviewer", "OPENAI_API_KEY": ""}, nil
+		return ports.ReviewerAccountLaunch{Env: map[string]string{"CODEX_HOME": "/accounts/reviewer", "OPENAI_API_KEY": ""}, Email: "reviewer@example.test"}, nil
 	}
 	t.Setenv("CODEX_HOME", "/accounts/worker-or-default")
 	worker.ReviewerConfig = domain.AgentConfig{Model: "preference", Effort: "high"}
@@ -81,7 +82,7 @@ func TestBoundReviewerKeepsAccountAndSettingsAcrossRestart(t *testing.T) {
 	}
 	assertLaunch := func(cfg ReviewerChatStart, providerID string) {
 		t.Helper()
-		if !cfg.PinnedSettings || cfg.Env["CODEX_HOME"] != "/accounts/reviewer" ||
+		if !cfg.PinnedSettings || cfg.ReviewerAccountEmail != "reviewer@example.test" || cfg.Env["CODEX_HOME"] != "/accounts/reviewer" ||
 			cfg.Env["OPENAI_API_KEY"] != "" || cfg.Model != binding.Model || cfg.Effort != binding.Effort ||
 			cfg.ProviderConversationID != providerID {
 			t.Fatalf("unexpected reviewer launch: pinned=%v model=%q effort=%q provider=%q",

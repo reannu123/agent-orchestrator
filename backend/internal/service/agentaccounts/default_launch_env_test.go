@@ -117,7 +117,7 @@ func TestReviewerLaunchEnvUsesOnlyExplicitEnrolledLogin(t *testing.T) {
 	assertReviewer := func() {
 		t.Helper()
 		env, err := svc.ReviewerLaunchEnv(ctx, "review")
-		if err != nil || env["CODEX_HOME"] != "/accounts/review" || store.bindings["worker-1"] != "worker" || len(store.bindings) != 1 {
+		if err != nil || env.Env["CODEX_HOME"] != "/accounts/review" || env.Email != "review@example.com" || store.bindings["worker-1"] != "worker" || len(store.bindings) != 1 {
 			t.Fatalf("reviewer account launch changed ownership or used the wrong login: %v", err)
 		}
 	}
@@ -125,16 +125,16 @@ func TestReviewerLaunchEnvUsesOnlyExplicitEnrolledLogin(t *testing.T) {
 	store.defaults[codex] = "worker"
 	assertReviewer()
 	for _, id := range []string{"", "missing", "/accounts/review", domain.DeviceAgentAccountID(codex), "other-provider"} {
-		if env, err := svc.ReviewerLaunchEnv(ctx, id); !errors.Is(err, ports.ErrAgentAccountUnknown) || env != nil {
+		if env, err := svc.ReviewerLaunchEnv(ctx, id); !errors.Is(err, ports.ErrAgentAccountUnknown) || env.Env != nil || env.Email != "" {
 			t.Fatalf("explicit account should be rejected: %v", err)
 		}
 	}
 	provider.signedInAs["/accounts/review"] = "different@example.com"
-	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env != nil {
+	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env.Env != nil || env.Email != "" {
 		t.Fatalf("identity mismatch should be rejected: %v", err)
 	}
 	provider.failing = map[string]bool{"/accounts/review": true}
-	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env != nil {
+	if env, err := svc.ReviewerLaunchEnv(ctx, "review"); !errors.Is(err, ports.ErrAgentAccountSignedOut) || env.Env != nil || env.Email != "" {
 		t.Fatalf("failed fresh identity probe should be rejected: %v", err)
 	}
 }
