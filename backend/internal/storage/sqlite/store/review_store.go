@@ -66,12 +66,12 @@ func (s *Store) SetReviewInterfaceMode(ctx context.Context, id string, mode doma
 	return n > 0, err
 }
 
-// RestoreReviewLaunchState writes a complete launch checkpoint. It also puts
-// that state back after a failed replacement, including cleared identifiers.
-func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Review, now time.Time) (bool, error) {
+// RestoreReviewLaunchState writes a complete launch checkpoint. On rollback,
+// it can also reactivate the conversation branch captured before replacement.
+func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Review, branchID string, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.RestoreReviewLaunchState(ctx, gen.RestoreReviewLaunchStateParams{
+	params := gen.RestoreReviewLaunchStateParams{
 		PRURL: review.PRURL, InterfaceMode: string(review.InterfaceMode), ReviewerHandleID: review.ReviewerHandleID,
 		AgentSessionID: review.AgentSessionID, ReviewerActivityState: string(review.ReviewerActivityState),
 		ReviewerLaunchID: review.ReviewerLaunchID, ProviderConversationID: review.ProviderConversationID,
@@ -80,8 +80,29 @@ func (s *Store) RestoreReviewLaunchState(ctx context.Context, review domain.Revi
 		ReviewerAccountID:   review.LaunchBinding.AccountID,
 		ReviewerBoundModel:  review.LaunchBinding.Model,
 		ReviewerBoundEffort: review.LaunchBinding.Effort,
+	}
+	if branchID == "" {
+		n, err := s.qw.RestoreReviewLaunchState(ctx, params)
+		return n > 0, err
+	}
+	var restored bool
+	err := s.inTx(ctx, "restore reviewer launch and conversation branch", func(q *gen.Queries) error {
+		n, err := q.RestoreReviewLaunchState(ctx, params)
+		if err != nil || n == 0 {
+			return err
+		}
+		conversation, err := q.SelectConversationByReview(ctx, nullableString(review.ID))
+		if err != nil {
+			return err
+		}
+		if _, err := q.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{ConversationID: conversation.ID, BranchID: branchID}); err != nil {
+			return err
+		}
+		_, err = q.ActivateConversationBranch(ctx, gen.ActivateConversationBranchParams{ID: conversation.ID, ActiveBranchID: branchID, UpdatedAt: now})
+		restored = err == nil
+		return err
 	})
-	return n > 0, err
+	return restored && err == nil, err
 }
 
 // GetReviewBySession returns the latest review row for a worker session,
